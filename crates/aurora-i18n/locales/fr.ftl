@@ -31,17 +31,18 @@ tui-keys =
       Entrée envoie    Échap NORMAL    Haut/Bas historique    PageUp/PageDown défile
       /w chuchoter  /s crier  /me ou : émote  /N canal  // dernier canal
       /tp SLurl  /home  /sit nom  /stand  /groundsit  /im nom
-      /group nom  /outfit nom  /afk  /close  /quit  /help
+      /tprequest et /tpoffer dans un IM  /group nom  /outfit nom
+      /afk  /close  /quit  /help
       Ctrl+Espace palette (tenues, repères, notes, AO, discussions)
     NORMAL
       i ou Entrée INSERTION    1-9 discussion    [ ] précédente/suivante    Tab non lue
       j/k g/G PageUp/PageDown défile    / recherche    c ferme la discussion
-      r radar    p profil    a AO et s’asseoir    s affiche ou masque le panneau
-      dans le panneau : j/k choisit, h/l onglet, Entrée profil ou s’asseoir,
-      m IM, t propose une téléportation, w marche vers
+      r radar    p profil    f amis    a aller : s’asseoir, se téléporter, AO
+      s affiche ou masque le panneau
+      dans le panneau : j/k g/G choisit, h/l onglet, Entrée agit sur la ligne,
+      m IM, t propose une téléportation, T demande une téléportation
       n/N pose debout suivante/précédente    A AO oui/non    S AO assis oui/non
       o tenues    d dialogues    x se lever    z absent    ? aide
-      flèches marcher et tourner    + / - monter et descendre    f voler
     Ctrl+C deux fois : se déconnecter et quitter
 tui-help-title = Touches
 tui-close-hint = Échap ferme
@@ -74,10 +75,9 @@ tui-offline-im = Message hors ligne : { $text }
 tui-afk-on = Vous êtes maintenant absent.
 tui-afk-off = Vous êtes de retour.
 tui-usage-tp = Utilisation : /tp Région/x/y/z ou une SLurl secondlife://
-tui-usage-im = Utilisation : /im partie d’un nom proche, ou un UUID
+tui-usage-im = Utilisation : /im partie du nom d’une personne proche ou d’un ami, ou un UUID
 tui-usage-group = Utilisation : /group partie d’un nom de groupe
 tui-no-sit-target = Rien où s’asseoir à proximité.
-tui-walking-to = Marche vers { $name }
 tui-teleport-to = Téléportation vers { $region }…
 tui-teleport-started = Téléportation lancée.
 tui-teleport-finished = Téléportation terminée.
@@ -120,13 +120,11 @@ tui-textbox-hint = Entrée envoie, Échap le garde pour plus tard
 tui-prompt-hint = y oui, n non, x ignore, Échap le garde pour plus tard
 tui-tab-radar = Radar
 tui-tab-inspect = Profil
-tui-tab-ao = AO
 tui-band-whisper = Chuchoter (10 m)
 tui-band-say = Dire (20 m)
 tui-band-shout = Crier (100 m)
 tui-band-region = Région
 tui-radar-empty = Personne à proximité.
-tui-inspect-distance = à { $meters } m, hauteur { $dz } m
 tui-inspect-sitting = Assis
 tui-inspect-titler = Texte au-dessus
 tui-inspect-no-titler = Aucun texte au-dessus.
@@ -134,9 +132,45 @@ tui-ao-state = AO { $enabled }, assis { $sits }
 tui-ao-none = Aucun ensemble AO : ajoutez un dossier #AO dans Aurora Viewer.
 tui-sit-targets = S’asseoir sur
 tui-no-sit-targets = Rien où s’asseoir à proximité.
+tui-tab-friends = Amis
+tui-tab-go = Aller
+tui-go-people = Se téléporter devant
+tui-go-ao = Ensembles AO
+tui-ao-set-active = { $name } (actif)
+tui-flag-sitting = assis
+tui-flag-typing = écrit
+tui-friends-empty = Pas encore d’amis.
+tui-friend-state-online = en ligne
+tui-friend-state-offline = hors ligne
+tui-friend-online = { $name } est en ligne.
+tui-friend-offline = { $name } est hors ligne.
+tui-friendship-ended = { $name } n’est plus votre ami.
+tui-friendship-accepted = { $name } a accepté votre amitié.
+tui-tprequest-offline = { $name } est hors ligne : une demande de téléportation demande qu’il soit en ligne.
+tui-tprequest-sent = Téléportation demandée à { $name }.
+tui-usage-tprequest = Utilisation : /tprequest message, dans un IM
+tui-usage-tpoffer = Utilisation : /tpoffer message, dans un IM
+tui-teleport-avatar = Téléportation devant { $name }…
+tui-teleport-avatar-unknown = La position de { $name } n’est pas encore connue.
+tui-dir-n = nord
+tui-dir-ne = nord-est
+tui-dir-e = est
+tui-dir-se = sud-est
+tui-dir-s = sud
+tui-dir-sw = sud-ouest
+tui-dir-w = ouest
+tui-dir-nw = nord-ouest
+tui-place = { $distance } m au { $direction }
+tui-place-here = ici même
+tui-place-about = environ { $place }
+tui-above = { $height } m plus haut
+tui-below = { $height } m plus bas
+tui-sit-text = assise : { $text }
+tui-sit-hover = texte : { $text }
+tui-object-name-pending = (nom pas encore reçu)
+tui-object-unnamed = (objet sans nom)
 tui-buffer-local = Local
 tui-buffer-system = Système
-tui-sit-target = (point d’assise)
 tui-not-slurl = Ce n’est pas une SLurl : { $slurl }
 tui-login-account = Compte (nom d’utilisateur) :
 tui-login-password = Mot de passe :

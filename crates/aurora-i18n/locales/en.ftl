@@ -31,17 +31,18 @@ tui-keys =
       Enter send    Esc NORMAL    Up/Down history    PageUp/PageDown scroll
       /w whisper  /s shout  /me or : emote  /N channel  // last channel
       /tp SLurl  /home  /sit name  /stand  /groundsit  /im name
-      /group name  /outfit name  /afk  /close  /quit  /help
+      /tprequest and /tpoffer in an IM  /group name  /outfit name
+      /afk  /close  /quit  /help
       Ctrl+Space palette (outfits, landmarks, notecards, AO, buffers)
     NORMAL
       i or Enter INSERT    1-9 buffer    [ ] previous/next    Tab unread
       j/k g/G PageUp/PageDown scroll    / search    c close buffer
-      r radar    p inspect    a AO and sit    s show or hide the sidebar
-      in the sidebar: j/k select, h/l tab, Enter inspect or sit,
-      m IM, t offer teleport, w walk to
+      r radar    p inspect    f friends    a go: sit, teleport to someone, AO
+      s show or hide the sidebar
+      in the sidebar: j/k g/G select, h/l tab, Enter acts on the row,
+      m IM, t offer teleport, T request teleport
       n/N next/previous stand    A AO on/off    S AO sits on/off
       o outfits    d dialogs    x stand up    z AFK    ? help
-      arrows walk and turn    + / - up and down    f fly
     Ctrl+C twice: log out and quit
 tui-help-title = Keys
 tui-close-hint = Esc closes
@@ -74,10 +75,9 @@ tui-offline-im = Offline message: { $text }
 tui-afk-on = You are now away.
 tui-afk-off = You are back.
 tui-usage-tp = Usage: /tp Region/x/y/z or a secondlife:// SLurl
-tui-usage-im = Usage: /im part of a nearby name, or a UUID
+tui-usage-im = Usage: /im part of a nearby or friend's name, or a UUID
 tui-usage-group = Usage: /group part of a group name
 tui-no-sit-target = Nothing to sit on nearby.
-tui-walking-to = Walking to { $name }
 tui-teleport-to = Teleporting to { $region }…
 tui-teleport-started = Teleport started.
 tui-teleport-finished = Teleport finished.
@@ -120,13 +120,11 @@ tui-textbox-hint = Enter sends, Esc keeps it for later
 tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
 tui-tab-radar = Radar
 tui-tab-inspect = Inspect
-tui-tab-ao = AO
 tui-band-whisper = Whisper (10 m)
 tui-band-say = Say (20 m)
 tui-band-shout = Shout (100 m)
 tui-band-region = Region
 tui-radar-empty = Nobody nearby.
-tui-inspect-distance = { $meters } m away, { $dz } m height
 tui-inspect-sitting = Sitting
 tui-inspect-titler = Overhead text
 tui-inspect-no-titler = No overhead text.
@@ -134,9 +132,45 @@ tui-ao-state = AO { $enabled }, sits { $sits }
 tui-ao-none = No AO set: add an #AO folder in Aurora Viewer.
 tui-sit-targets = Sit on
 tui-no-sit-targets = Nothing to sit on nearby.
+tui-tab-friends = Friends
+tui-tab-go = Go
+tui-go-people = Teleport in front of
+tui-go-ao = AO sets
+tui-ao-set-active = { $name } (active)
+tui-flag-sitting = sitting
+tui-flag-typing = typing
+tui-friends-empty = No friends yet.
+tui-friend-state-online = online
+tui-friend-state-offline = offline
+tui-friend-online = { $name } is online.
+tui-friend-offline = { $name } is offline.
+tui-friendship-ended = { $name } is no longer your friend.
+tui-friendship-accepted = { $name } accepted your friendship.
+tui-tprequest-offline = { $name } is offline: a teleport request needs them online.
+tui-tprequest-sent = Teleport requested from { $name }.
+tui-usage-tprequest = Usage: /tprequest message, in an IM
+tui-usage-tpoffer = Usage: /tpoffer message, in an IM
+tui-teleport-avatar = Teleporting in front of { $name }…
+tui-teleport-avatar-unknown = The position of { $name } is not known yet.
+tui-dir-n = north
+tui-dir-ne = north-east
+tui-dir-e = east
+tui-dir-se = south-east
+tui-dir-s = south
+tui-dir-sw = south-west
+tui-dir-w = west
+tui-dir-nw = north-west
+tui-place = { $distance } m { $direction }
+tui-place-here = right here
+tui-place-about = about { $place }
+tui-above = { $height } m up
+tui-below = { $height } m down
+tui-sit-text = sit: { $text }
+tui-sit-hover = text: { $text }
+tui-object-name-pending = (name not received yet)
+tui-object-unnamed = (unnamed object)
 tui-buffer-local = Local
 tui-buffer-system = System
-tui-sit-target = (sit target)
 tui-not-slurl = Not a SLurl: { $slurl }
 tui-login-account = Account (username):
 tui-login-password = Password:

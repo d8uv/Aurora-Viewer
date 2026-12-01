@@ -2,7 +2,7 @@
 //! Fits an 80x24 pane: the buffer rail folds away under 100 columns and the
 //! sidebar takes at most half the width.
 
-use crate::app::{App, Focus, Mode, Overlay, Tab};
+use crate::app::{App, Focus, Mode, Overlay, Row, Tab};
 use crate::dialogs::{self, Kind};
 use crate::world::{Band, BufferKind, Line as ChatLine, LineKind};
 use aurora_i18n::tr;
@@ -76,7 +76,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let w = &app.world;
-    let p = w.position;
+    let p = w.self_position();
     let mut spans = vec![
         Span::styled(w.name_of(app.agent()), Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(" "),
@@ -315,7 +315,8 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let tabs: Vec<Span> = [
         (Tab::Radar, tr!("tui-tab-radar")),
         (Tab::Inspect, tr!("tui-tab-inspect")),
-        (Tab::Ao, tr!("tui-tab-ao")),
+        (Tab::Friends, tr!("tui-tab-friends")),
+        (Tab::Go, tr!("tui-tab-go")),
     ]
     .into_iter()
     .map(|(tab, label)| {
@@ -333,64 +334,100 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         .title(Line::from(tabs));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let rows = app.rows();
+    let pick = app.picked(&rows).filter(|_| focused);
     let (lines, selected_row) = match app.tab {
-        Tab::Radar => radar_lines(app),
+        Tab::Radar => radar_lines(app, pick),
         Tab::Inspect => (inspect_lines(app), None),
-        Tab::Ao => ao_lines(app),
+        Tab::Friends => friends_lines(app, pick),
+        Tab::Go => go_lines(app, pick),
     };
-    let height = usize::from(inner.height);
-    let top = selected_row.map_or(0, |row| (row + 1).saturating_sub(height));
-    let top = u16::try_from(top).unwrap_or(0);
+    // Rows wrap on a narrow pane: scroll by wrapped height, so the selected
+    // row stays in view.
+    let width = usize::from(inner.width.max(1));
+    let heights: Vec<usize> = lines.iter().map(|l| l.width().max(1).div_ceil(width)).collect();
+    let top = selected_row.map_or(0, |row| {
+        let end: usize = heights[..=row.min(heights.len().saturating_sub(1))].iter().sum();
+        end.saturating_sub(usize::from(inner.height))
+    });
+    // The terminal cursor sits on the selected row, where screen readers
+    // and magnifiers follow it.
+    if let Some(row) = selected_row.filter(|_| app.overlay == Overlay::None && inner.height > 0) {
+        let y = heights[..row].iter().sum::<usize>().saturating_sub(top);
+        let y = inner.y + u16::try_from(y).unwrap_or(0).min(inner.height - 1);
+        frame.set_cursor_position(Position::new(inner.x, y));
+    }
+    let top = u16::try_from(top).unwrap_or(u16::MAX);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((top, 0)), inner);
 }
 
-fn selected_style(selected: bool, focused: bool) -> Style {
-    if selected && focused {
+fn selected_style(selected: bool) -> Style {
+    if selected {
         Style::new().add_modifier(Modifier::REVERSED)
     } else {
         Style::new()
     }
 }
 
-fn radar_lines(app: &App) -> (Vec<Line<'static>>, Option<usize>) {
+fn header(text: &str) -> Line<'static> {
+    Line::styled(text.to_owned(), dim().add_modifier(Modifier::BOLD))
+}
+
+/// Where someone is, in words; "about" when only the coarse map knows.
+fn place(n: &crate::world::Nearby) -> String {
+    let place = crate::world::describe(n.offset.as_vec3());
+    if n.coarse { tr!("tui-place-about", place = place) } else { place }
+}
+
+/// Pushes a row, noting its line when it is the selected one.
+fn push_row(lines: &mut Vec<Line<'static>>, selected_row: &mut Option<usize>, text: String, selected: bool) {
+    if selected {
+        *selected_row = Some(lines.len());
+    }
+    lines.push(Line::styled(text, selected_style(selected)));
+}
+
+fn radar_lines(app: &App, pick: Option<Row>) -> (Vec<Line<'static>>, Option<usize>) {
     let radar = app.world.radar();
     if radar.is_empty() {
         return (vec![Line::styled(tr!("tui-radar-empty"), dim())], None);
     }
-    let focused = app.focus == Focus::Sidebar;
     let mut lines = Vec::new();
     let mut band = None;
     let mut selected_row = None;
-    for (i, n) in radar.iter().enumerate() {
+    for n in &radar {
         let b = Band::of(n.distance);
         if band != Some(b) {
             band = Some(b);
-            lines.push(Line::styled(band_label(b), dim().add_modifier(Modifier::BOLD)));
+            lines.push(header(band_label(b)));
         }
-        if i == app.selected {
-            selected_row = Some(lines.len());
-        }
-        let mut flags = String::new();
-        if n.typing {
-            flags.push('…');
-        }
+        let mut text = format!("{}, {}", n.name, place(n));
         if n.sitting {
-            flags.push('⑁');
+            text = format!("{text}, {}", tr!("tui-flag-sitting"));
         }
-        let distance = if n.coarse {
-            format!("~{:.0}m", n.distance)
+        if n.typing {
+            text = format!("{text}, {}", tr!("tui-flag-typing"));
+        }
+        push_row(&mut lines, &mut selected_row, text, pick == Some(Row::Avatar(n.id)));
+    }
+    (lines, selected_row)
+}
+
+fn friends_lines(app: &App, pick: Option<Row>) -> (Vec<Line<'static>>, Option<usize>) {
+    if app.friends.is_empty() {
+        return (vec![Line::styled(tr!("tui-friends-empty"), dim())], None);
+    }
+    let mut lines = Vec::new();
+    let mut selected_row = None;
+    for id in app.friends.sorted(|id| app.world.name_of(id)) {
+        let online = app.friends.get(id).is_some_and(|f| f.online);
+        let state = if online {
+            tr!("tui-friend-state-online")
         } else {
-            format!("{:.0}m", n.distance)
+            tr!("tui-friend-state-offline")
         };
-        let dz = if n.dz.abs() >= 2.0 {
-            format!(" {:+.0}", n.dz)
-        } else {
-            String::new()
-        };
-        lines.push(Line::styled(
-            format!("{flags:<2}{} {distance}{dz}", n.name),
-            selected_style(i == app.selected, focused),
-        ));
+        let text = format!("{}, {state}", app.world.name_of(id));
+        push_row(&mut lines, &mut selected_row, text, pick == Some(Row::Friend(id)));
     }
     (lines, selected_row)
 }
@@ -405,20 +442,23 @@ fn inspect_lines(app: &App) -> Vec<Line<'static>> {
     if !username.is_empty() {
         lines.push(Line::styled(username, dim()));
     }
+    if let Some(f) = app.friends.get(id) {
+        lines.push(Line::raw(if f.online {
+            tr!("tui-friend-state-online")
+        } else {
+            tr!("tui-friend-state-offline")
+        }));
+    }
     if id != me
         && let Some(n) = w.radar().into_iter().find(|n| n.id == id)
     {
-        lines.push(Line::raw(tr!(
-            "tui-inspect-distance",
-            meters = format!("{:.1}", n.distance),
-            dz = format!("{:+.1}", n.dz)
-        )));
+        lines.push(Line::raw(place(&n)));
         if n.sitting {
             lines.push(Line::raw(tr!("tui-inspect-sitting")));
         }
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(tr!("tui-inspect-titler"), dim().add_modifier(Modifier::BOLD)));
+    lines.push(header(tr!("tui-inspect-titler")));
     let titler = w.titler(id);
     if titler.is_empty() {
         lines.push(Line::styled(tr!("tui-inspect-no-titler"), dim()));
@@ -430,41 +470,43 @@ fn inspect_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn ao_lines(app: &App) -> (Vec<Line<'static>>, Option<usize>) {
-    let focused = app.focus == Focus::Sidebar;
-    let mut lines = vec![Line::raw(tr!(
-        "tui-ao-state",
-        enabled = on_off(app.ao.enabled),
-        sits = on_off(app.ao.sits)
-    ))];
+fn go_lines(app: &App, pick: Option<Row>) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut lines = Vec::new();
     let mut selected_row = None;
-    let (sets, targets) = app.ao_rows();
-    if sets == 0 {
-        lines.push(Line::styled(tr!("tui-ao-none"), dim()));
-    }
-    for (i, set) in app.ao.sets.iter().enumerate() {
-        if i == app.selected {
-            selected_row = Some(lines.len());
-        }
-        let marker = if i == app.ao.selected { '▸' } else { ' ' };
-        lines.push(Line::styled(
-            format!("{marker} {}", set.name),
-            selected_style(i == app.selected, focused),
-        ));
-    }
-    lines.push(Line::styled(tr!("tui-sit-targets"), dim().add_modifier(Modifier::BOLD)));
+    lines.push(header(tr!("tui-sit-targets")));
+    let targets = app.world.sit_targets(app.config.far);
     if targets.is_empty() {
         lines.push(Line::styled(tr!("tui-no-sit-targets"), dim()));
     }
-    for (j, (_, label, distance)) in targets.iter().enumerate() {
-        let i = sets + j;
-        if i == app.selected {
-            selected_row = Some(lines.len());
-        }
-        lines.push(Line::styled(
-            format!("  {label} {distance:.0}m"),
-            selected_style(i == app.selected, focused),
-        ));
+    for t in &targets {
+        let text = format!("{}, {}", t.label, crate::world::describe(t.offset));
+        push_row(&mut lines, &mut selected_row, text, pick == Some(Row::Sit(t.id)));
+    }
+    lines.push(header(tr!("tui-go-people")));
+    let people = app.go_people();
+    if people.is_empty() {
+        lines.push(Line::styled(tr!("tui-radar-empty"), dim()));
+    }
+    for n in &people {
+        let text = format!("{}, {}", n.name, place(n));
+        push_row(&mut lines, &mut selected_row, text, pick == Some(Row::Person(n.id)));
+    }
+    lines.push(header(tr!("tui-go-ao")));
+    lines.push(Line::raw(tr!(
+        "tui-ao-state",
+        enabled = on_off(app.ao.enabled),
+        sits = on_off(app.ao.sits)
+    )));
+    if app.ao.sets.is_empty() {
+        lines.push(Line::styled(tr!("tui-ao-none"), dim()));
+    }
+    for (i, set) in app.ao.sets.iter().enumerate() {
+        let text = if i == app.ao.selected {
+            tr!("tui-ao-set-active", name = set.name.clone())
+        } else {
+            set.name.clone()
+        };
+        push_row(&mut lines, &mut selected_row, text, pick == Some(Row::AoSet(i)));
     }
     (lines, selected_row)
 }
@@ -628,5 +670,20 @@ mod tests {
         assert!(small.contains("1500B -> 2 parts"), "{small}");
         let large = screen(120, 40, &app);
         assert!(large.contains(tr!("tui-buffer-local")), "{large}");
+
+        let friend = uuid::Uuid::from_u128(7);
+        app.friends.form(friend);
+        app.friends.set_online(&[friend], true);
+        app.sidebar = true;
+        for (tab, expect) in [
+            (Tab::Radar, tr!("tui-radar-empty").to_owned()),
+            (Tab::Inspect, tr!("tui-inspect-no-titler").to_owned()),
+            (Tab::Friends, tr!("tui-friend-state-online").to_owned()),
+            (Tab::Go, tr!("tui-sit-targets").to_owned()),
+        ] {
+            app.tab = tab;
+            let text = screen(120, 40, &app);
+            assert!(text.contains(&expect), "{text}");
+        }
     }
 }

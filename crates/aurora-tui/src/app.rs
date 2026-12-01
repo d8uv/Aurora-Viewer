@@ -23,6 +23,7 @@ use crate::ao::Ao;
 use crate::composer;
 use crate::config::Config;
 use crate::dialogs::{self, Answer, Kind, Queue, TEXTBOX_MAGIC, im};
+use crate::friends::Friends;
 use crate::inventory::{self, Inventory};
 use crate::outfit::{self, Outfit};
 use crate::rlva::{Effect, Rlva};
@@ -44,11 +45,12 @@ const FT_NOTECARD: i32 = 7;
 const AT_NOTECARD: i32 = 7;
 /// LLAgent's typing stop: no key for this long ends the typing animation.
 const TYPING_IDLE: Duration = Duration::from_secs(5);
-/// A held arrow key repeats faster than this; a lone press walks this long.
-const MOVE_HOLD: Duration = Duration::from_millis(400);
-const WALK_STEER: Duration = Duration::from_millis(250);
-const WALK_TIMEOUT: Duration = Duration::from_secs(60);
-const WALK_ARRIVED: f64 = 2.5;
+/// How often unnamed sit targets are asked for their names, and how many
+/// at once: a handful of RequestObjectPropertiesFamily, never a flood.
+const PROPS_EVERY: Duration = Duration::from_secs(1);
+const PROPS_BATCH: usize = 8;
+/// People one can teleport in front of: shout range.
+const GO_RANGE: f64 = 100.0;
 /// A prompt does not open over a sentence being typed, nor right after a key.
 const PROMPT_QUIET: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
@@ -70,7 +72,21 @@ pub enum Focus {
 pub enum Tab {
     Radar,
     Inspect,
-    Ao,
+    Friends,
+    /// Places to sit, people to stand in front of, and the AO sets.
+    Go,
+}
+
+/// What a sidebar row acts on. The selection follows the row's target,
+/// not its position: a list re-sorted as people move never turns Enter
+/// onto something other than what was read out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Avatar(Uuid),
+    Friend(Uuid),
+    Sit(Uuid),
+    Person(Uuid),
+    AoSet(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,8 +266,10 @@ pub struct App {
     history: Vec<String>,
     history_pos: Option<usize>,
     draft: String,
-    pub selected: usize,
+    pub pick: Option<Row>,
     pub inspect: Option<Uuid>,
+    pub friends: Friends,
+    props_at: Option<Instant>,
     pub last_channel: i32,
     pub out: Vec<NetCommand>,
     paced: VecDeque<(Instant, NetCommand)>,
@@ -272,10 +290,6 @@ pub struct App {
     group_queue: HashMap<Uuid, Vec<String>>,
     joined: HashSet<Uuid>,
     yaw: f32,
-    pub flying: bool,
-    move_flags: u32,
-    move_until: Option<Instant>,
-    pub walk_to: Option<(Uuid, Instant)>,
     teleports: HashMap<Uuid, Vec3>,
     notecards: HashMap<Uuid, String>,
     asked_items: HashSet<Uuid>,
@@ -318,8 +332,10 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             draft: String::new(),
-            selected: 0,
+            pick: None,
             inspect: None,
+            friends: Friends::from_login(&login.raw),
+            props_at: None,
             last_channel: 0,
             out: Vec::new(),
             paced: VecDeque::new(),
@@ -340,10 +356,6 @@ impl App {
             group_queue: HashMap::new(),
             joined: HashSet::new(),
             yaw: login.look_at.y.atan2(login.look_at.x),
-            flying: false,
-            move_flags: 0,
-            move_until: None,
-            walk_to: None,
             teleports: HashMap::new(),
             notecards: HashMap::new(),
             asked_items: HashSet::new(),
@@ -355,6 +367,9 @@ impl App {
         app.out.push(NetCommand::RefuseNeighbourRegions(true));
         if !login.message.trim().is_empty() {
             app.system(login.message.trim().to_owned());
+        }
+        for id in app.friends.ids().collect::<Vec<_>>() {
+            app.world.ask_name(id);
         }
         app.fetch_folders();
         app
@@ -676,13 +691,28 @@ impl App {
             }
             NetEvent::MainRegionChanged { handle } => {
                 self.world.main_region(handle);
-                self.walk_to = None;
             }
             NetEvent::AgentMovementComplete { position, .. } => self.world.position = position,
+            NetEvent::ObjectProperties(props) => self.world.set_props(&props),
+            NetEvent::FriendsOnline { ids, online } => {
+                for id in self.friends.set_online(&ids, online) {
+                    let name = self.world.name_of(id);
+                    self.system(if online {
+                        tr!("tui-friend-online", name = name)
+                    } else {
+                        tr!("tui-friend-offline", name = name)
+                    });
+                }
+            }
+            NetEvent::FriendshipTerminated(id) => {
+                if self.friends.remove(id) {
+                    self.system(tr!("tui-friendship-ended", name = self.world.name_of(id)));
+                }
+            }
             NetEvent::ObjectUpdates { handle, objects } => self.world.object_updates(handle, &objects),
             NetEvent::TerseUpdates { handle, updates } => {
                 for u in &updates {
-                    self.world.terse(handle, u.local_id, u.position);
+                    self.world.terse(handle, u.local_id, u.position, u.rotation);
                 }
             }
             NetEvent::ObjectsKilled { handle, local_ids } => {
@@ -776,10 +806,7 @@ impl App {
             }
             NetEvent::TeleportStarted { .. } => self.system(tr!("tui-teleport-started")),
             NetEvent::TeleportProgress { message, .. } if !message.is_empty() => self.system(message),
-            NetEvent::TeleportFinished { .. } => {
-                self.walk_to = None;
-                self.system(tr!("tui-teleport-finished"));
-            }
+            NetEvent::TeleportFinished { .. } => self.system(tr!("tui-teleport-finished")),
             NetEvent::TeleportRegionResolved { request, result } => {
                 let Some(position) = self.teleports.remove(&request) else { return };
                 match result {
@@ -1073,6 +1100,12 @@ impl App {
             im::INVENTORY_DECLINED => self.system(tr!("tui-offer-declined", name = m.from_name)),
             im::LURE_DECLINED => self.system(tr!("tui-lure-declined", name = m.from_name)),
             im::FRIENDSHIP_OFFERED => self.system(tr!("tui-friendship-offered", name = m.from_name)),
+            // LLAvatarTracker::formFriendship.
+            im::FRIENDSHIP_ACCEPTED => {
+                self.friends.form(m.from_agent_id);
+                self.world.ask_name(m.from_agent_id);
+                self.system(tr!("tui-friendship-accepted", name = m.from_name));
+            }
             im::TELEPORT_REQUEST => self.system(tr!("tui-teleport-request", name = m.from_name, text = m.message)),
             other => log::debug!("IM dialog {other} from {from} ignored"),
         }
@@ -1307,10 +1340,10 @@ impl App {
             "sit" => {
                 let targets = self.world.sit_targets(self.config.far);
                 let pick = if args.is_empty() {
-                    targets.first().map(|t| t.0)
+                    targets.first().map(|t| t.id)
                 } else {
                     let q = args.to_lowercase();
-                    targets.iter().find(|t| t.1.to_lowercase().contains(&q)).map(|t| t.0)
+                    targets.iter().find(|t| t.label.to_lowercase().contains(&q)).map(|t| t.id)
                 };
                 match pick {
                     Some(target) => self.sit(target),
@@ -1325,23 +1358,13 @@ impl App {
                     self.system(tr!("tui-rlva-blocked"));
                 }
             }
-            "im" => {
-                let q = args.to_lowercase();
-                let found = self
-                    .world
-                    .radar()
-                    .into_iter()
-                    .find(|n| !q.is_empty() && (n.name.to_lowercase().contains(&q) || n.username.to_lowercase().contains(&q)))
-                    .map(|n| n.id)
-                    .or_else(|| Uuid::parse_str(args).ok());
-                match found {
-                    Some(id) => {
-                        let i = self.im_buffer(id);
-                        self.switch(i);
-                    }
-                    None => self.system(tr!("tui-usage-im")),
+            "im" => match self.find_person(args) {
+                Some(id) => {
+                    let i = self.im_buffer(id);
+                    self.switch(i);
                 }
-            }
+                None => self.system(tr!("tui-usage-im")),
+            },
             "group" => {
                 let q = args.to_lowercase();
                 let found = self
@@ -1370,6 +1393,14 @@ impl App {
                     }
                 }
             }
+            "tprequest" | "tpreq" => match self.im_target() {
+                Some(to) => self.request_teleport(to, args),
+                None => self.system(tr!("tui-usage-tprequest")),
+            },
+            "tpoffer" => match self.im_target() {
+                Some(to) => self.offer_teleport(to, args),
+                None => self.system(tr!("tui-usage-tpoffer")),
+            },
             "afk" => self.set_afk(!self.afk, false),
             "quit" | "logout" => self.begin_quit(now),
             "help" => self.overlay = Overlay::Help,
@@ -1380,11 +1411,91 @@ impl App {
         true
     }
 
+    /// Someone nearby or a friend, by part of their name, or a UUID.
+    fn find_person(&self, query: &str) -> Option<Uuid> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let matches = |name: &str, username: &str| name.to_lowercase().contains(&q) || username.to_lowercase().contains(&q);
+        self.world
+            .radar()
+            .into_iter()
+            .find(|n| matches(&n.name, &n.username))
+            .map(|n| n.id)
+            .or_else(|| {
+                self.friends.ids().find(|id| {
+                    let (name, username) = self.world.names.get(id).cloned().unwrap_or_default();
+                    matches(&name, &username)
+                })
+            })
+            .or_else(|| Uuid::parse_str(query.trim()).ok())
+    }
+
+    /// The other agent of the IM buffer in front.
+    fn im_target(&self) -> Option<Uuid> {
+        match self.world.buffers.get(self.current)?.kind {
+            BufferKind::Im(to) => Some(to),
+            _ => None,
+        }
+    }
+
+    /// LLAvatarActions::teleportRequest: only an online friend, or someone
+    /// who is not a friend (canRequestTeleport).
+    fn request_teleport(&mut self, to: Uuid, message: &str) {
+        let name = self.world.name_of(to);
+        if !self.friends.can_request_teleport(to) {
+            return self.system(tr!("tui-tprequest-offline", name = name));
+        }
+        // RLVa hides the message when IMs to them are blocked.
+        let message = if self.rlva.can_im(to) {
+            message.trim().to_owned()
+        } else {
+            String::new()
+        };
+        self.out.push(NetCommand::SendImDialog {
+            to,
+            dialog: im::TELEPORT_REQUEST,
+            id: Uuid::nil(),
+            message,
+            bucket: Vec::new(),
+        });
+        self.system(tr!("tui-tprequest-sent", name = name));
+    }
+
+    fn offer_teleport(&mut self, to: Uuid, message: &str) {
+        let message = match message.trim() {
+            "" => tr!("tui-lure-message").to_owned(),
+            m => m.to_owned(),
+        };
+        self.out.push(NetCommand::OfferTeleport { to: vec![to], message });
+        self.system(tr!("tui-lure-sent", name = self.world.name_of(to)));
+    }
+
+    /// Teleport a step in front of someone in the region, facing them
+    /// (FSRadar::teleportToAvatar). A parcel landing point still wins.
+    fn teleport_in_front(&mut self, id: Uuid) {
+        if !self.rlva.can_teleport() {
+            return self.system(tr!("tui-rlva-blocked"));
+        }
+        let name = self.world.name_of(id);
+        let Some((position, look_at)) = self.world.in_front_of(id) else {
+            return self.system(tr!("tui-teleport-avatar-unknown", name = name));
+        };
+        // The next AgentUpdate keeps facing them.
+        self.yaw = look_at.y.atan2(look_at.x);
+        self.out.push(NetCommand::TeleportTo {
+            handle: self.world.region,
+            position,
+            look_at,
+        });
+        self.system(tr!("tui-teleport-avatar", name = name));
+    }
+
     fn sit(&mut self, target: Uuid) {
         if !self.rlva.can_sit() {
             return self.system(tr!("tui-rlva-blocked"));
         }
-        self.walk_to = None;
         self.out.push(NetCommand::RequestSit {
             handle: self.world.region,
             target,
@@ -1501,12 +1612,15 @@ impl App {
         if self.typing.is_some_and(|t| now - t >= TYPING_IDLE) || self.im_typing.is_some_and(|(_, t)| now - t >= TYPING_IDLE) {
             self.stop_typing();
         }
-        if self.move_until.is_some_and(|t| now >= t) {
-            self.move_until = None;
-            self.move_flags = 0;
-            self.dirty = true;
+        if self.props_at.is_none_or(|t| now - t >= PROPS_EVERY) {
+            self.props_at = Some(now);
+            for object in self.world.take_property_requests(self.config.far, PROPS_BATCH) {
+                self.out.push(NetCommand::RequestObjectProperties {
+                    handle: self.world.region,
+                    object,
+                });
+            }
         }
-        self.steer(now);
         let changes = self.ao.update(now, None);
         self.animate(changes);
         let worn = self.world.worn_items();
@@ -1533,36 +1647,7 @@ impl App {
 
     /// The next instant `tick` has work at, besides the 1 Hz status tick.
     pub fn next_deadline(&self) -> Option<Instant> {
-        [
-            self.paced.front().map(|(t, _)| *t),
-            self.move_until,
-            self.walk_to.map(|_| Instant::now() + WALK_STEER),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    /// Autopilot to an avatar (LLAgent::startAutoPilotGlobal, simplified to
-    /// steering toward the avatar until within arrival range).
-    fn steer(&mut self, now: Instant) {
-        let Some((target, since)) = self.walk_to else { return };
-        let here = self.world.agent_global();
-        let arrived = match self.world.avatar_global(target) {
-            Some(there) => {
-                let d = there - here;
-                let flat = (d.x * d.x + d.y * d.y).sqrt();
-                if flat > WALK_ARRIVED {
-                    self.yaw = d.y.atan2(d.x) as f32;
-                }
-                flat <= WALK_ARRIVED
-            }
-            None => true,
-        };
-        if arrived || now - since >= WALK_TIMEOUT {
-            self.walk_to = None;
-            self.dirty = true;
-        }
+        self.paced.front().map(|(t, _)| *t)
     }
 
     pub fn controls(&self) -> AgentControls {
@@ -1578,13 +1663,7 @@ impl App {
         // centred on the camera, and `far` keeps it small.
         c.camera_center = self.world.self_position() - at * 3.0 + Vec3::Z;
         c.far = self.config.far;
-        let mut flags = self.move_flags;
-        if self.walk_to.is_some() {
-            flags |= control::AT_POS;
-        }
-        if self.flying {
-            flags |= control::FLY;
-        }
+        let mut flags = 0;
         if self.afk {
             flags |= control::AWAY;
         }
@@ -1794,14 +1873,8 @@ impl App {
             self.sidebar = true;
             self.focus = Focus::Sidebar;
             self.tab = tab;
-            self.selected = 0;
+            self.pick = None;
         }
-    }
-
-    fn movement(&mut self, flags: u32, now: Instant) {
-        self.walk_to = None;
-        self.move_flags = flags;
-        self.move_until = Some(now + MOVE_HOLD);
     }
 
     fn normal_key(&mut self, key: KeyEvent, now: Instant) -> bool {
@@ -1823,7 +1896,8 @@ impl App {
             }
             KeyCode::Char(']') => self.switch((self.current + 1) % self.world.buffers.len()),
             KeyCode::Char('r') => self.toggle_tab(Tab::Radar),
-            KeyCode::Char('a') => self.toggle_tab(Tab::Ao),
+            KeyCode::Char('a') => self.toggle_tab(Tab::Go),
+            KeyCode::Char('f') => self.toggle_tab(Tab::Friends),
             KeyCode::Char('p') => self.toggle_tab(Tab::Inspect),
             KeyCode::Char('s') => {
                 self.sidebar = !self.sidebar;
@@ -1865,97 +1939,120 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
             KeyCode::Char('g') => self.scroll = usize::MAX / 2,
             KeyCode::Char('G') => self.scroll = 0,
-            KeyCode::Up => self.movement(control::AT_POS, now),
-            KeyCode::Down => self.movement(control::AT_NEG, now),
-            KeyCode::Left | KeyCode::Right => {
-                let step = 15f32.to_radians();
-                self.yaw += if key.code == KeyCode::Left { step } else { -step };
-            }
-            KeyCode::Char('+') => self.movement(control::UP_POS, now),
-            KeyCode::Char('-') => self.movement(control::UP_NEG, now),
-            KeyCode::Char('f') => self.flying = !self.flying,
             _ => return false,
         }
         true
     }
 
-    /// The rows of the AO tab: the sets, then the sit targets.
-    pub fn ao_rows(&self) -> (usize, Vec<(Uuid, String, f32)>) {
-        (self.ao.sets.len(), self.world.sit_targets(self.config.far))
+    /// People one can teleport in front of: in the region, within shout
+    /// range, with a known height.
+    pub fn go_people(&self) -> Vec<world::Nearby> {
+        self.world
+            .radar()
+            .into_iter()
+            .filter(|n| n.distance <= GO_RANGE && self.world.in_front_of(n.id).is_some())
+            .collect()
+    }
+
+    /// The rows of the sidebar tab in front, in display order.
+    pub fn rows(&self) -> Vec<Row> {
+        match self.tab {
+            Tab::Radar => self.world.radar().into_iter().map(|n| Row::Avatar(n.id)).collect(),
+            Tab::Inspect => Vec::new(),
+            Tab::Friends => self
+                .friends
+                .sorted(|id| self.world.name_of(id))
+                .into_iter()
+                .map(Row::Friend)
+                .collect(),
+            Tab::Go => self
+                .world
+                .sit_targets(self.config.far)
+                .into_iter()
+                .map(|t| Row::Sit(t.id))
+                .chain(self.go_people().into_iter().map(|n| Row::Person(n.id)))
+                .chain((0..self.ao.sets.len()).map(Row::AoSet))
+                .collect(),
+        }
+    }
+
+    /// The selected row: the picked target while it is listed, else the
+    /// first row. The display and the keys both go through here.
+    pub fn picked(&self, rows: &[Row]) -> Option<Row> {
+        self.pick.filter(|p| rows.contains(p)).or_else(|| rows.first().copied())
     }
 
     fn sidebar_key(&mut self, key: KeyEvent, now: Instant) -> bool {
-        let radar = match self.tab {
-            Tab::Radar => self.world.radar(),
-            _ => Vec::new(),
-        };
-        let selected_avatar = match self.tab {
-            Tab::Radar => radar.get(self.selected).map(|n| n.id),
-            Tab::Inspect => self.inspect,
-            Tab::Ao => None,
-        };
-        let rows = match self.tab {
-            Tab::Radar => radar.len(),
-            Tab::Inspect => 0,
-            Tab::Ao => {
-                let (sets, targets) = self.ao_rows();
-                sets + targets.len()
-            }
+        let rows = self.rows();
+        let row = self.picked(&rows);
+        let at = row.and_then(|r| rows.iter().position(|x| *x == r)).unwrap_or(0);
+        let person = match (self.tab, row) {
+            (Tab::Inspect, _) => self.inspect,
+            (_, Some(Row::Avatar(id) | Row::Friend(id) | Row::Person(id))) => Some(id),
+            _ => None,
         };
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(rows.saturating_sub(1)),
-            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.pick = rows.get((at + 1).min(rows.len().saturating_sub(1))).copied();
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.pick = rows.get(at.saturating_sub(1)).copied(),
+            KeyCode::Char('g') | KeyCode::Home => self.pick = rows.first().copied(),
+            KeyCode::Char('G') | KeyCode::End => self.pick = rows.last().copied(),
             KeyCode::Char('h') | KeyCode::Char('l') => {
-                let order = [Tab::Radar, Tab::Inspect, Tab::Ao];
+                let order = [Tab::Radar, Tab::Inspect, Tab::Friends, Tab::Go];
+                let n = order.len();
                 let i = order.iter().position(|t| *t == self.tab).unwrap_or(0);
-                self.tab = order[if key.code == KeyCode::Char('l') { (i + 1) % 3 } else { (i + 2) % 3 }];
-                self.selected = 0;
+                self.tab = order[if key.code == KeyCode::Char('l') {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }];
+                self.pick = None;
             }
             KeyCode::Esc => self.focus = Focus::Chat,
-            KeyCode::Enter => match self.tab {
-                Tab::Radar => {
-                    if let Some(id) = selected_avatar {
-                        self.inspect = Some(id);
-                        self.tab = Tab::Inspect;
-                    }
+            KeyCode::Enter => match row {
+                Some(Row::Avatar(id)) => {
+                    self.inspect = Some(id);
+                    self.world.ask_name(id);
+                    self.tab = Tab::Inspect;
                 }
-                Tab::Ao => {
-                    let (sets, targets) = self.ao_rows();
-                    if self.selected < sets {
-                        let changes = self.ao.select(now, self.selected);
-                        self.animate(changes);
-                    } else if let Some(t) = targets.get(self.selected - sets) {
-                        self.sit(t.0);
-                    }
+                Some(Row::Friend(id)) => self.open_im(id),
+                Some(Row::Sit(id)) => self.sit(id),
+                Some(Row::Person(id)) => self.teleport_in_front(id),
+                Some(Row::AoSet(i)) => {
+                    let changes = self.ao.select(now, i);
+                    self.animate(changes);
                 }
-                Tab::Inspect => {}
+                None => {}
             },
-            KeyCode::Char('m') if selected_avatar.is_some() => {
-                if let Some(id) = selected_avatar {
-                    let i = self.im_buffer(id);
-                    self.switch(i);
-                    self.focus = Focus::Chat;
-                    self.mode = Mode::Insert;
+            KeyCode::Char('m') if person.is_some() => {
+                if let Some(id) = person {
+                    self.open_im(id);
                 }
             }
-            KeyCode::Char('t') if selected_avatar.is_some() => {
-                if let Some(id) = selected_avatar {
-                    self.out.push(NetCommand::OfferTeleport {
-                        to: vec![id],
-                        message: tr!("tui-lure-message").to_owned(),
-                    });
-                    self.system(tr!("tui-lure-sent", name = self.world.name_of(id)));
+            KeyCode::Char('t') if person.is_some() => {
+                if let Some(id) = person {
+                    self.offer_teleport(id, "");
                 }
             }
-            KeyCode::Char('w') if selected_avatar.is_some() => {
-                if let Some(id) = selected_avatar {
-                    self.walk_to = Some((id, now));
-                    self.system(tr!("tui-walking-to", name = self.world.name_of(id)));
+            KeyCode::Char('T') if person.is_some() => {
+                if let Some(id) = person {
+                    self.open_im(id);
+                    self.input = "/tprequest ".to_owned();
+                    self.cursor = self.input.len();
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// Their IM buffer, ready to type in.
+    fn open_im(&mut self, id: Uuid) {
+        let i = self.im_buffer(id);
+        self.switch(i);
+        self.focus = Focus::Chat;
+        self.mode = Mode::Insert;
     }
 
     // ---- prompts and palette --------------------------------------------

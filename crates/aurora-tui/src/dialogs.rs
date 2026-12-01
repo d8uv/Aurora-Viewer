@@ -46,6 +46,7 @@ pub mod im {
     pub const TELEPORT_REQUEST: u8 = 26;
     pub const GROUP_NOTICE: u8 = 32;
     pub const FRIENDSHIP_OFFERED: u8 = 38;
+    pub const FRIENDSHIP_ACCEPTED: u8 = 39;
     pub const TYPING_START: u8 = 41;
     pub const TYPING_STOP: u8 = 42;
 }

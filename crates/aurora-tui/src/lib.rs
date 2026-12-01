@@ -8,6 +8,7 @@ pub mod cli;
 pub mod composer;
 pub mod config;
 pub mod dialogs;
+pub mod friends;
 pub mod inventory;
 pub mod login;
 pub mod outfit;

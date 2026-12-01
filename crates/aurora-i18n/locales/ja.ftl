@@ -28,17 +28,18 @@ tui-keys =
       Enter 送信    Esc ノーマル    Up/Down 履歴    PageUp/PageDown スクロール
       /w ささやく  /s 叫ぶ  /me または : エモート  /N チャンネル  // 前回のチャンネル
       /tp SLurl  /home  /sit 名前  /stand  /groundsit  /im 名前
-      /group 名前  /outfit 名前  /afk  /close  /quit  /help
+      ＩＭ内で /tprequest と /tpoffer  /group 名前  /outfit 名前
+      /afk  /close  /quit  /help
       Ctrl+Space パレット（アウトフィット、ランドマーク、ノートカード、ＡＯ、会話）
     ノーマルモード
       i または Enter 入力    1-9 会話    [ ] 前／次    Tab 未読
       j/k g/G PageUp/PageDown スクロール    / 検索    c 会話を閉じる
-      r レーダー    p プロフィール    a ＡＯと座る    s サイドバーの表示／非表示
-      サイドバー内：j/k 選択、h/l タブ、Enter プロフィールまたは座る、
-      m ＩＭ、t テレポートを送る、w 歩いて向かう
+      r レーダー    p プロフィール    f フレンド    a 移動：座る、テレポート、ＡＯ
+      s サイドバーの表示／非表示
+      サイドバー内：j/k g/G 選択、h/l タブ、Enter 行を実行、
+      m ＩＭ、t テレポートを送る、T テレポートを依頼
       n/N 次／前の立ちポーズ    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
       o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
-      矢印 歩く・向きを変える    + / - 上昇・下降    f 飛ぶ
     Ctrl+C を２回：ログアウトして終了
 tui-help-title = キー
 tui-close-hint = Esc で閉じる
@@ -65,10 +66,9 @@ tui-offline-im = オフラインメッセージ：{ $text }
 tui-afk-on = 離席中になりました。
 tui-afk-off = 戻りました。
 tui-usage-tp = 使い方：/tp リージョン/x/y/z または secondlife:// のＳＬurl
-tui-usage-im = 使い方：/im 近くの人の名前の一部、またはＵＵＩＤ
+tui-usage-im = 使い方：/im 近くの人またはフレンドの名前の一部、またはＵＵＩＤ
 tui-usage-group = 使い方：/group グループ名の一部
 tui-no-sit-target = 近くに座れるものがありません。
-tui-walking-to = { $name }さんへ歩いています
 tui-teleport-to = { $region }へテレポートしています…
 tui-teleport-started = テレポートを開始しました。
 tui-teleport-finished = テレポートが完了しました。
@@ -108,13 +108,11 @@ tui-textbox-hint = Enter で送信、Esc で後回し
 tui-prompt-hint = y はい、n いいえ、x 無視、Esc で後回し
 tui-tab-radar = レーダー
 tui-tab-inspect = プロフィール
-tui-tab-ao = ＡＯ
 tui-band-whisper = ささやき（１０ｍ）
 tui-band-say = 会話（２０ｍ）
 tui-band-shout = 叫び（１００ｍ）
 tui-band-region = リージョン
 tui-radar-empty = 近くに誰もいません。
-tui-inspect-distance = 距離{ $meters }ｍ、高さ{ $dz }ｍ
 tui-inspect-sitting = 座っています
 tui-inspect-titler = 頭上のテキスト
 tui-inspect-no-titler = 頭上のテキストはありません。
@@ -122,9 +120,45 @@ tui-ao-state = ＡＯ{ $enabled }、座り{ $sits }
 tui-ao-none = ＡＯセットがありません。Auroraビューアで #AO フォルダを追加してください。
 tui-sit-targets = 座る
 tui-no-sit-targets = 近くに座れるものがありません。
+tui-tab-friends = フレンド
+tui-tab-go = 移動
+tui-go-people = 目の前にテレポート
+tui-go-ao = ＡＯセット
+tui-ao-set-active = { $name }（使用中）
+tui-flag-sitting = 座っています
+tui-flag-typing = 入力中
+tui-friends-empty = フレンドはまだいません。
+tui-friend-state-online = オンライン
+tui-friend-state-offline = オフライン
+tui-friend-online = { $name }さんがオンラインになりました。
+tui-friend-offline = { $name }さんがオフラインになりました。
+tui-friendship-ended = { $name }さんとのフレンド登録が解除されました。
+tui-friendship-accepted = { $name }さんがフレンド登録を承諾しました。
+tui-tprequest-offline = { $name }さんはオフラインです。テレポートの依頼には相手がオンラインである必要があります。
+tui-tprequest-sent = { $name }さんにテレポートを依頼しました。
+tui-usage-tprequest = 使い方：ＩＭで /tprequest メッセージ
+tui-usage-tpoffer = 使い方：ＩＭで /tpoffer メッセージ
+tui-teleport-avatar = { $name }さんの目の前にテレポートしています…
+tui-teleport-avatar-unknown = { $name }さんの位置はまだわかりません。
+tui-dir-n = 北
+tui-dir-ne = 北東
+tui-dir-e = 東
+tui-dir-se = 南東
+tui-dir-s = 南
+tui-dir-sw = 南西
+tui-dir-w = 西
+tui-dir-nw = 北西
+tui-place = { $direction }へ{ $distance }ｍ
+tui-place-here = すぐここ
+tui-place-about = 約{ $place }
+tui-above = { $height }ｍ上
+tui-below = { $height }ｍ下
+tui-sit-text = 座る：{ $text }
+tui-sit-hover = テキスト：{ $text }
+tui-object-name-pending = （名前はまだ届いていません）
+tui-object-unnamed = （名前のないオブジェクト）
 tui-buffer-local = 近くのチャット
 tui-buffer-system = システム
-tui-sit-target = （座る位置）
 tui-not-slurl = ＳＬurlではありません：{ $slurl }
 tui-login-account = アカウント（ユーザー名）：
 tui-login-password = パスワード：

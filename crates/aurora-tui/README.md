@@ -50,16 +50,33 @@ configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
 
 - `i` or `Enter` INSERT · `1`–`9` buffer · `[` `]` previous/next · `Tab` next unread
 - `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
-- `r` radar · `p` inspect · `a` AO and sit · `s` show/hide the sidebar
-- In the sidebar: `j`/`k` select, `h`/`l` tab, `Enter` inspect or sit, `m` IM,
-  `t` offer teleport, `w` walk to
+- `r` radar · `p` inspect · `f` friends · `a` go · `s` show/hide the sidebar
+- In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
+  row, `m` IM, `t` offer teleport, `T` request a teleport
 - `n`/`N` next/previous stand · `A` AO on/off · `S` AO sits on/off
 - `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
-- Arrows walk and turn · `+`/`-` up/down · `f` fly
 - `Ctrl+C` twice: log out and quit
 
 Slash commands: `/tp SLurl`, `/home`, `/sit name`, `/stand`, `/groundsit`,
 `/im name`, `/group name`, `/outfit name`, `/afk`, `/close`, `/quit`, `/help`.
+In an IM, `/tprequest message` asks them to teleport you (they must be
+online, as in Firestorm) and `/tpoffer message` offers them a teleport.
+
+There is no walking with the arrow keys: the sidebar lists places instead,
+each one read as a single line of plain text, and the terminal cursor sits
+on the selected line for screen readers.
+
+- **Radar**: nearby avatars by range, "name, 12 m north-east, 3 m up,
+  sitting, typing". `Enter` opens Inspect.
+- **Inspect**: the avatar's names, place, friend state and the hover text of
+  their attachments (titlers).
+- **Friends**: online first, then by name. `Enter` opens an IM, `T` an IM
+  ready to send `/tprequest`, `t` offers a teleport.
+- **Go**: things to sit on, named after their object ("Bar stool: Left seat,
+  sit: Relax, text: …") with where they are; until the simulator sends the
+  object's name the line says so. Then people within 100 m: `Enter`
+  teleports 1.5 m in front of them, facing them (a parcel landing point can
+  still move you). Then the AO sets.
 
 Posts longer than 1023 UTF-8 bytes are split on sentence or word boundaries
 (never inside a character), with `...` continuation markers and a 375 ms pause
@@ -145,7 +162,8 @@ each login. There is no plain-text fallback.
   Saved outfits built in the desktop viewer can be worn with `o`.
 - **No visual assets:** no texture, mesh, material or sound is downloaded or
   decoded. Object updates are kept only for radar, attachments, hover text
-  (titlers) and sitting.
+  (titlers) and sitting. The names of nearby seats are asked for with
+  RequestObjectPropertiesFamily, at most 8 a second, each object once.
 - **Interest list:** the camera sits just behind the avatar with `Far` at 64 m
   by default; `--far 32` keeps busy regions quieter.
 - **Agent updates:** sent on any change (movement, rotation, flags) and as a
