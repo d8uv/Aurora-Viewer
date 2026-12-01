@@ -7,30 +7,49 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64 = "0.23.1"
-flate2 = "1.1.10"
-zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"] }
+base64 = { version = "0.23.1", optional = true }
+flate2 = { version = "1.1.10", optional = true }
+zopfli = { version = "0.8.4", default-features = false, features = ["std", "zlib"], optional = true }
 glam = "0.34.1"
-image = { version = "0.25.10", default-features = false, features = ["png", "tga", "jpeg", "bmp"] }
-log = "0.4.34"
-openjpeg-sys = "1.0.12"
-rayon = "1.12.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "tga", "jpeg", "bmp"], optional = true }
+log = { version = "0.4.34", optional = true }
+openjpeg-sys = { version = "1.0.12", optional = true }
+rayon = { version = "1.12.0", optional = true }
 serde_json = "1.0.151"
 thiserror = "2.0.21"
 uuid = "1.27.0"
-vorbis_rs = "0.5.6"
-meshopt = "0.7.0"
-parry3d = "0.31.1"
+vorbis_rs = { version = "0.5.6", optional = true }
+meshopt = { version = "0.7.0", optional = true }
+parry3d = { version = "0.31.1", optional = true }
 # AES-256-GCM and HKDF of the sealed cache files (sealed.rs); already in
 # the tree through the voice stack (webrtc), ISC / MIT / Apache-2.0
 ring = "0.17.14"
 aurora-llsd = { path = "../aurora-llsd" }
 # The texture decoder (JPEG 2000); openjpeg-sys stays for what it refuses
 # and for encoding
-aurora-j2k = { path = "../aurora-j2k" }
+aurora-j2k = { path = "../aurora-j2k", optional = true }
 
 [build-dependencies]
-cc = "1.6.0"
+cc = { version = "1.6.0", optional = true }
+
+[features]
+# Desktop callers keep every decoder. Protocol callers need only data formats
+# (gestures, animations, wearables, material metadata) and the sealed cache.
+default = ["visual"]
+visual = [
+    "dep:aurora-j2k",
+    "dep:base64",
+    "dep:cc",
+    "dep:flate2",
+    "dep:image",
+    "dep:log",
+    "dep:meshopt",
+    "dep:openjpeg-sys",
+    "dep:parry3d",
+    "dep:rayon",
+    "dep:vorbis_rs",
+    "dep:zopfli",
+]
 
 [lints]
 workspace = true

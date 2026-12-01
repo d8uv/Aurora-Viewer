@@ -17,11 +17,11 @@
 //! Asset decoders for the Aurora viewer.
 //!
 //! Ports of the Second Life / Firestorm viewer asset formats (originally LGPL 2.1):
-//! - [`j2k`] - JPEG2000 textures (`llimage/llimagej2c.cpp`, `llimagej2coj/llimagej2coj.cpp`)
-//! - [`mesh`] - mesh assets (`llmath/llvolume.cpp`, `llprimitive/llmodel.cpp`,
+//! - `j2k` - JPEG2000 textures (`llimage/llimagej2c.cpp`, `llimagej2coj/llimagej2coj.cpp`)
+//! - `mesh` - mesh assets (`llmath/llvolume.cpp`, `llprimitive/llmodel.cpp`,
 //!   `newview/llmeshrepository.cpp`)
-//! - [`llm`] - avatar base meshes (`llappearance/llpolymesh.cpp`, `llappearance/llpolymorph.cpp`)
-//! - [`skeleton`] - avatar skeleton `avatar_skeleton.xml` (`llappearance/llavatarappearance.cpp`, `llcharacter/lljoint.cpp`)
+//! - `llm` - avatar base meshes (`llappearance/llpolymesh.cpp`, `llappearance/llpolymorph.cpp`)
+//! - `skeleton` - avatar skeleton `avatar_skeleton.xml` (`llappearance/llavatarappearance.cpp`, `llcharacter/lljoint.cpp`)
 //! - [`material`] - GLTF material assets (`llprimitive/llgltfmaterial.cpp`, `newview/llgltfmateriallist.cpp`)
 //!
 //! [`sealed`] encrypts the files of the disk cache (with a key passed in).
@@ -29,21 +29,35 @@
 //! Every decoder is pure (no global state), returns [`AssetError`] on malformed
 //! input and never panics, so all of them can be called concurrently from rayon
 //! worker threads.
+//!
+//! The default `visual` feature includes the image, geometry and sound
+//! decoders/importers. Disable default features for protocol-only consumers.
 
 pub mod anim;
 pub mod gesture;
+#[cfg(feature = "visual")]
 pub mod import_animation;
+#[cfg(feature = "visual")]
 pub mod import_gltf;
+#[cfg(feature = "visual")]
 pub mod import_material;
+#[cfg(feature = "visual")]
 pub mod import_mesh;
+#[cfg(feature = "visual")]
 pub mod import_sound;
+#[cfg(feature = "visual")]
 pub mod import_texture;
+#[cfg(feature = "visual")]
 pub mod j2k;
+#[cfg(feature = "visual")]
 pub mod llm;
 pub mod material;
+#[cfg(feature = "visual")]
 pub mod mesh;
+#[cfg(feature = "visual")]
 pub mod mesh_physics;
 pub mod sealed;
+#[cfg(feature = "visual")]
 pub mod skeleton;
 pub mod wearable;
 
@@ -51,10 +65,14 @@ pub use anim::{
     Animation, JointMotion, native_joint_priorities, parse_animation, parse_animation_upload, prepare_animation_upload,
     rewrite_animation_upload,
 };
+#[cfg(feature = "visual")]
 pub use j2k::{DecodeTimings, DecodedImage, J2kInfo, bytes_for_discard, decode_j2k, decode_j2k_timed, j2k_info};
+#[cfg(feature = "visual")]
 pub use llm::{LlmMesh, LlmMorph, parse_llm};
 pub use material::{AlphaMode, PbrMaterial, TextureTransform, parse_material_asset};
+#[cfg(feature = "visual")]
 pub use mesh::{MeshFace, MeshHeader, SkinInfo, decode_mesh_lod, decode_skin, legacy_triangle_order, parse_mesh_header};
+#[cfg(feature = "visual")]
 pub use skeleton::{Joint, Skeleton};
 
 /// Error type shared by all asset decoders.
@@ -119,6 +137,7 @@ impl<'a> ByteReader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    #[cfg(feature = "visual")]
     pub(crate) fn seek(&mut self, pos: usize) -> Result<(), AssetError> {
         if pos > self.data.len() {
             return Err(AssetError::Truncated("seek past end"));
@@ -156,10 +175,12 @@ impl<'a> ByteReader<'a> {
         Ok(f32::from_bits(self.u32(what)?))
     }
 
+    #[cfg(feature = "visual")]
     pub(crate) fn vec2(&mut self, what: &'static str) -> Result<[f32; 2], AssetError> {
         Ok([self.f32(what)?, self.f32(what)?])
     }
 
+    #[cfg(feature = "visual")]
     pub(crate) fn vec3(&mut self, what: &'static str) -> Result<[f32; 3], AssetError> {
         Ok([self.f32(what)?, self.f32(what)?, self.f32(what)?])
     }

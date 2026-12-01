@@ -1,0 +1,27 @@
+// One tab per avatar. Replace the accounts, then:
+//   zellij --layout crates/aurora-tui/zellij-layout.kdl
+// Each tab asks for its own password (or uses the remembered login), and each
+// account gets its own profile folder, so the instances never share a file.
+layout {
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        children
+    }
+    tab name="Jane" focus=true {
+        pane command="aurora-tui" {
+            args "--account" "jane.resident" "--far" "48"
+        }
+    }
+    tab name="Alex" {
+        pane command="aurora-tui" {
+            args "--account" "alex.resident" "--far" "48"
+        }
+    }
+    tab name="Sam" {
+        pane command="aurora-tui" {
+            args "--account" "sam.resident" "--far" "32" "--rlva"
+        }
+    }
+}

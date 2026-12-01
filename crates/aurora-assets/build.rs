@@ -1,4 +1,10 @@
 fn main() {
+    #[cfg(feature = "visual")]
+    build_vhacd();
+}
+
+#[cfg(feature = "visual")]
+fn build_vhacd() {
     for file in ["native/vhacd/bridge.cpp", "native/vhacd/VHACD.h"] {
         println!("cargo:rerun-if-changed={file}");
     }

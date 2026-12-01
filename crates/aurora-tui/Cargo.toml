@@ -1,0 +1,32 @@
+[package]
+name = "aurora-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Lightweight terminal Second Life sidekick viewer built on aurora-net"
+
+[dependencies]
+aurora-i18n = { version = "0.1.0", path = "../aurora-i18n" }
+aurora-llsd = { version = "0.1.0", path = "../aurora-llsd" }
+aurora-net = { version = "0.1.0", path = "../aurora-net" }
+aurora-version = { version = "0.1.0", path = "../aurora-version" }
+crossbeam-channel = "0.5.17"
+crossterm = "0.29.0"
+directories = "6.0.0"
+env_logger = "0.11.11"
+glam = "0.34.1"
+keyring = "4"
+log = "0.4.34"
+md5 = "0.8.1"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+uuid = { version = "1.27.0", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
+[lints]
+workspace = true

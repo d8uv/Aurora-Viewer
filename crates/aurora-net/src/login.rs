@@ -38,6 +38,20 @@ pub const SL_BETA_GRID: &str = "https://login.aditi.lindenlab.com/cgi-bin/login.
 
 pub const CHANNEL: &str = "Aurora Viewer";
 
+static CHANNEL_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Lets another front end (aurora-tui) name its own viewer channel, so that
+/// its sessions are not counted with the desktop viewer's. Set once, before
+/// the first login.
+pub fn set_channel(channel: &str) {
+    let _ = CHANNEL_OVERRIDE.set(channel.to_owned());
+}
+
+/// The channel sent at login: `CHANNEL` unless `set_channel` named another.
+pub fn channel() -> &'static str {
+    CHANNEL_OVERRIDE.get().map_or(CHANNEL, String::as_str)
+}
+
 #[derive(Debug, Clone)]
 pub enum StartLocation {
     Last,
@@ -505,7 +519,7 @@ fn build_params(req: &LoginRequest, uri: &str) -> Llsd {
     p.insert("last".into(), last.into());
     p.insert("passwd".into(), hash_password(&req.password, is_linden_grid(&req.login_uri)).into());
     p.insert("start".into(), req.start.to_login_string().into());
-    p.insert("channel".into(), CHANNEL.into());
+    p.insert("channel".into(), channel().into());
     p.insert("version".into(), aurora_version::login_version().into());
     p.insert(
         "platform".into(),

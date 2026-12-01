@@ -1,0 +1,207 @@
+use aurora_i18n::tr;
+use aurora_net::{AssetConnections, NetClient};
+use aurora_tui::{
+    app::App,
+    cli::{self, Parsed},
+    config::Config,
+    login,
+    profile::Profile,
+    ui,
+};
+use crossbeam_channel::{after, never, select, unbounded};
+use crossterm::{
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    execute,
+};
+use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Sessions of this front end are counted apart from the desktop viewer's.
+const CHANNEL: &str = "Aurora Viewer (TUI)";
+/// The status line (ping, AO timers) refreshes at most this often when idle.
+const TICK: Duration = Duration::from_secs(1);
+/// Bursts of updates in a busy region redraw at most 20 times a second.
+const MIN_FRAME: Duration = Duration::from_millis(50);
+
+fn main() -> std::process::ExitCode {
+    aurora_i18n::select("default", None);
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("aurora-tui: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
+    let args = match cli::parse(std::env::args().skip(1)) {
+        Ok(Parsed::Run(args)) => *args,
+        Ok(Parsed::Version) => {
+            println!("aurora-tui {}", aurora_version::version());
+            return Ok(());
+        }
+        Ok(Parsed::Help) => {
+            println!("{}", tr!("tui-help"));
+            return Ok(());
+        }
+        Ok(Parsed::Notices) => {
+            print!(
+                "{}\n{}",
+                include_str!("../../../NOTICE.md"),
+                include_str!("../../../THIRD-PARTY-LICENSES.md")
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(io::Error::other(tr!("tui-arguments", error = error))),
+    };
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other(tr!("tui-terminal-required")));
+    }
+    aurora_net::login::set_channel(CHANNEL);
+    let name = args
+        .profile
+        .clone()
+        .or_else(|| args.account.clone())
+        .unwrap_or_else(|| "default".into());
+    let profile = Profile::open(&name, args.profile_dir.as_deref())?;
+    profile.init_logging();
+    let mut config = Config::load(&profile.config);
+    if let Some(far) = args.far {
+        config.far = far;
+    }
+    if let Some(kbps) = args.bandwidth {
+        config.bandwidth = kbps;
+    }
+    let rlva = args.rlva || config.rlva;
+    log::info!(
+        "aurora-tui {} profile {} ({})",
+        aurora_version::version(),
+        profile.name,
+        profile.data.display()
+    );
+
+    let (net, login) = if args.offline {
+        (None, Arc::new(login::offline()))
+    } else {
+        login::prepare();
+        let net = NetClient::new(AssetConnections::Limited).map_err(io::Error::other)?;
+        net.set_bandwidth(config.bandwidth);
+        let grid = args
+            .grid
+            .clone()
+            .or_else(|| config.grid.clone())
+            .unwrap_or_else(|| aurora_net::login::SL_MAIN_GRID.to_owned());
+        let account = args.account.clone().or_else(|| config.account.clone());
+        let start = login::start_location(&args.location).map_err(io::Error::other)?;
+        let login = login::run(&net, &grid, account, start)?;
+        (Some(net), login)
+    };
+    let now = Instant::now();
+    let mut app = App::new(&login, config, rlva, now);
+    app.offline = net.is_none();
+    if app.offline {
+        app.world.system(tr!("tui-offline-preview"), app.current);
+    }
+
+    let mut terminal = ratatui::try_init()?;
+    let result = execute!(io::stdout(), EnableBracketedPaste).and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref()));
+    let paste_result = execute!(io::stdout(), DisableBracketedPaste);
+    let restore_result = ratatui::try_restore();
+    let errors: Vec<_> = [result, paste_result, restore_result]
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(errors.join("; ")))
+    }
+}
+
+fn flush(app: &mut App, net: Option<&NetClient>) {
+    let commands = std::mem::take(&mut app.out);
+    if let Some(net) = net {
+        for command in commands {
+            net.send(command);
+        }
+        net.set_controls(app.controls());
+    }
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Option<&NetClient>) -> io::Result<()> {
+    let (input_tx, input_rx) = unbounded();
+    // crossterm's read blocks: the thread sleeps until a key, a paste or a
+    // resize, and the main loop wakes only for those, the network or a timer.
+    std::thread::Builder::new().name("tui-input".into()).spawn(move || {
+        while let Ok(event) = event::read() {
+            if input_tx.send(event).is_err() {
+                break;
+            }
+        }
+    })?;
+    let events = net.map_or_else(never, |n| n.events.clone());
+    let mut last_draw = Instant::now() - MIN_FRAME;
+    let mut next_tick = Instant::now() + TICK;
+    app.dirty = true;
+    flush(app, net);
+    while !app.quit {
+        let now = Instant::now();
+        if app.dirty && now >= last_draw + MIN_FRAME {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            app.dirty = false;
+            last_draw = now;
+        }
+        if app.bell {
+            app.bell = false;
+            let mut out = io::stdout();
+            out.write_all(b"\x07")?;
+            out.flush()?;
+        }
+        let mut deadline = app.next_deadline().map_or(next_tick, |d| d.min(next_tick));
+        if app.dirty {
+            deadline = deadline.min(last_draw + MIN_FRAME);
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        select! {
+            recv(events) -> event => match event {
+                Ok((_, event)) => {
+                    app.on_net(event, Instant::now());
+                    // Take the rest of a burst before drawing once.
+                    while let Ok((_, event)) = events.try_recv() {
+                        app.on_net(event, Instant::now());
+                    }
+                }
+                Err(_) => app.quit = true,
+            },
+            recv(input_rx) -> event => match event {
+                Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    if app.on_key(key, Instant::now()) {
+                        app.dirty = true;
+                    }
+                }
+                Ok(Event::Paste(text)) => app.on_paste(&text, Instant::now()),
+                Ok(Event::Resize(..)) => app.dirty = true,
+                Ok(_) => {}
+                Err(_) => app.quit = true,
+            },
+            recv(after(wait)) -> _ => {}
+        }
+        let now = Instant::now();
+        app.tick(now);
+        if now >= next_tick {
+            next_tick = now + TICK;
+            if let Some(net) = net {
+                let ping = net.stats.snapshot().ping_ms;
+                if ping != app.ping {
+                    app.ping = ping;
+                    app.dirty = true;
+                }
+            }
+        }
+        flush(app, net);
+    }
+    Ok(())
+}

@@ -1,4 +1,145 @@
 language-name = 日本語
+tui-insert = 入力
+tui-normal = ノーマル
+tui-on = オン
+tui-off = オフ
+tui-composer = { $bytes }Ｂ -> { $parts }分割
+tui-arguments = { $error }。--help を参照してください。
+tui-terminal-required = 対話型の端末が必要です。対話なしのオプションは --help を参照してください。
+tui-offline-preview = オフラインのプレビューです。グリッドには接続しておらず、入力した内容は送信されません。
+tui-help =
+    aurora-tui - 端末用のSecond Lifeビューア（Auroraビューア）
+    使い方：aurora-tui [options]
+      -a, --account NAME   ログインするアカウント（プロファイル名にもなります）
+      -p, --profile NAME   プロファイル名、またはデータ・キャッシュ・ログ用のフォルダのパス
+      -l, --location WHERE last、home、または secondlife:// のＳＬurl（既定：last）
+          --grid URI       ログインＵＲＩ（既定：Second Lifeのメイングリッド）
+          --far DISTANCE   描画距離、３２～１０２４（既定：６４）
+          --bandwidth KBPS 最大帯域幅
+          --rlva           このセッションでＲＬＶａをオンにします
+          --offline        接続せずにインターフェースをプレビューします
+          --notices        著作権と依存関係の表示を出力します
+      -h, --help           このヘルプを表示します
+      -V, --version        バージョンを表示します
+    パスワードとＭＦＡコードは端末で入力します。
+    設定：~/.config/aurora-tui/config.toml と macros.toml
+tui-keys =
+    入力モード
+      Enter 送信    Esc ノーマル    Up/Down 履歴    PageUp/PageDown スクロール
+      /w ささやく  /s 叫ぶ  /me または : エモート  /N チャンネル  // 前回のチャンネル
+      /tp SLurl  /home  /sit 名前  /stand  /groundsit  /im 名前
+      /group 名前  /outfit 名前  /afk  /close  /quit  /help
+      Ctrl+Space パレット（アウトフィット、ランドマーク、ノートカード、ＡＯ、会話）
+    ノーマルモード
+      i または Enter 入力    1-9 会話    [ ] 前／次    Tab 未読
+      j/k g/G PageUp/PageDown スクロール    / 検索    c 会話を閉じる
+      r レーダー    p プロフィール    a ＡＯと座る    s サイドバーの表示／非表示
+      サイドバー内：j/k 選択、h/l タブ、Enter プロフィールまたは座る、
+      m ＩＭ、t テレポートを送る、w 歩いて向かう
+      n/N 次／前の立ちポーズ    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
+      o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
+      矢印 歩く・向きを変える    + / - 上昇・下降    f 飛ぶ
+    Ctrl+C を２回：ログアウトして終了
+tui-help-title = キー
+tui-close-hint = Esc で閉じる
+tui-quit-confirm = もう一度 Ctrl+C を押すとログアウトして終了します。
+tui-logging-out = ログアウトしています…
+tui-disconnected = 切断されました：{ $reason }
+tui-status-ao = ＡＯ：{ $set } ▸ { $anim }
+tui-status-afk = 離席中
+tui-status-offline = オフライン
+tui-status-dialogs = ダイアログ{ $count }件
+tui-dialog-waiting = ダイアログが{ $count }件待っています。Esc の後に d で開きます。
+tui-search = { $title } - 検索：{ $query }
+tui-typing = { $names }が入力中…
+tui-no-last-channel = まだチャンネルを使っていません。// は前回のチャンネルを繰り返します。
+tui-channel-too-long = チャンネル番号が大きすぎます。
+tui-whispers = { $name }のささやき
+tui-shouts = { $name }の叫び
+tui-rlva-blocked = ＲＬＶａによりブロックされました。
+tui-group = グループ
+tui-session-failed = セッションを開始できませんでした：{ $error }
+tui-session-closed = セッションは終了しました。
+tui-auto-response = { $name }さんからの自動返信
+tui-offline-im = オフラインメッセージ：{ $text }
+tui-afk-on = 離席中になりました。
+tui-afk-off = 戻りました。
+tui-usage-tp = 使い方：/tp リージョン/x/y/z または secondlife:// のＳＬurl
+tui-usage-im = 使い方：/im 近くの人の名前の一部、またはＵＵＩＤ
+tui-usage-group = 使い方：/group グループ名の一部
+tui-no-sit-target = 近くに座れるものがありません。
+tui-walking-to = { $name }さんへ歩いています
+tui-teleport-to = { $region }へテレポートしています…
+tui-teleport-started = テレポートを開始しました。
+tui-teleport-finished = テレポートが完了しました。
+tui-teleport-failed = テレポートに失敗しました：{ $reason }
+tui-map-destination = { $object }が目的地を示しています：{ $slurl }
+tui-region-restart = リージョンは{ $seconds }秒後に再起動します。
+tui-dialog-from = { $object }（所有者：{ $owner }）
+tui-question = スクリプトが次の許可を求めています：{ $permissions }
+tui-notecard-failed = ノートカード「{ $name }」を読み込めませんでした。
+tui-notecard-hint = j/k PageUp/PageDown でスクロール、Esc で閉じる
+tui-offer-title = { $name }さんからアイテムが届きました
+tui-offer-accepted = { $name }さんがアイテムを受け取りました。
+tui-offer-declined = { $name }さんがアイテムを断りました。
+tui-lure-title = { $name }さんからテレポートの誘い
+tui-lure-declined = { $name }さんがテレポートの誘いを断りました。
+tui-lure-message = こちらへどうぞ！
+tui-lure-sent = { $name }さんにテレポートを送りました。
+tui-group-invite-title = { $name }さんからグループへの招待
+tui-group-notice = { $name }さんからのグループ通知：{ $text }
+tui-friendship-offered = { $name }さんからフレンド登録の申し込みがありました。
+tui-teleport-request = { $name }さんがテレポートを求めています：{ $text }
+tui-outfit-wearing = { $name }を着用しています…
+tui-outfit-failed = アウトフィットを着用できませんでした：{ $error }
+tui-home = ホーム
+tui-kind-outfit = アウトフィット
+tui-kind-landmark = ランドマーク
+tui-kind-notecard = ノートカード
+tui-kind-teleport = テレポート
+tui-kind-ao = ＡＯ
+tui-kind-group = グループ
+tui-kind-buffer = 会話
+tui-palette = パレット
+tui-palette-hint = 入力して絞り込み、Up/Down で選択、Enter で実行、Esc で閉じる
+tui-no-match = 該当なし
+tui-menu-hint = 1-9、0、a、b で選択、x で無視、Esc で後回し
+tui-textbox-hint = Enter で送信、Esc で後回し
+tui-prompt-hint = y はい、n いいえ、x 無視、Esc で後回し
+tui-tab-radar = レーダー
+tui-tab-inspect = プロフィール
+tui-tab-ao = ＡＯ
+tui-band-whisper = ささやき（１０ｍ）
+tui-band-say = 会話（２０ｍ）
+tui-band-shout = 叫び（１００ｍ）
+tui-band-region = リージョン
+tui-radar-empty = 近くに誰もいません。
+tui-inspect-distance = 距離{ $meters }ｍ、高さ{ $dz }ｍ
+tui-inspect-sitting = 座っています
+tui-inspect-titler = 頭上のテキスト
+tui-inspect-no-titler = 頭上のテキストはありません。
+tui-ao-state = ＡＯ{ $enabled }、座り{ $sits }
+tui-ao-none = ＡＯセットがありません。Auroraビューアで #AO フォルダを追加してください。
+tui-sit-targets = 座る
+tui-no-sit-targets = 近くに座れるものがありません。
+tui-buffer-local = 近くのチャット
+tui-buffer-system = システム
+tui-sit-target = （座る位置）
+tui-not-slurl = ＳＬurlではありません：{ $slurl }
+tui-login-account = アカウント（ユーザー名）：
+tui-login-password = パスワード：
+tui-login-progress = { $name }でログインしています…
+tui-login-network-stopped = ネットワークのスレッドが停止しました。
+tui-login-remember = パスワードをシステムのキーリングに保存しますか？
+tui-login-no-keyring = キーリングが使えないため、パスワードは保存されませんでした。
+tui-login-mfa = 認証コード：
+tui-login-tos = 利用規約に同意しますか？
+tui-login-tos-refused = 利用規約に同意しませんでした。
+tui-login-continue = 続けますか？
+tui-login-cancelled = ログインを取り消しました。
+tui-login-retry = { $seconds }秒後に再試行します（Ctrl+C で中止）。
+tui-login-next-server = ログインは{ $server }で続きます。許可しますか？
+tui-login-unencrypted = { $server }は暗号化されていません。それでもログインしますか？
 avatar-studio-title = アバタースタジオ
 avatar-studio-pose = ポーズ
 avatar-studio-pose-animated = ＡＯ／インワールド

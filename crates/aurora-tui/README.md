@@ -1,0 +1,201 @@
+# aurora-tui
+
+A keyboard-first terminal viewer for Second Life (Agni), built for roleplay
+and for running many avatars side by side in Zellij. It reuses Aurora Viewer's
+protocol crates (`aurora-net`, `aurora-msg`, `aurora-llsd`) and follows the
+same Firestorm behaviour for outfits, the AO and RLVa, without any graphics,
+texture, mesh or audio code.
+
+> **Status: not yet validated on the grid.** Everything below was built and
+> unit-tested offline; the online paths (login, outfit restore, AO, RLVa,
+> dialogs) need a human test on Agni before they are relied on.
+
+## Running
+
+```sh
+cargo run -p aurora-tui -- --help
+cargo run -p aurora-tui -- --offline                 # interface preview, no network
+cargo run -p aurora-tui -- --account jane.resident --location home
+```
+
+| Option | Meaning |
+|---|---|
+| `-a, --account NAME` | account to log in as (also names the profile) |
+| `-p, --profile NAME\|DIR` | profile name, or a folder for its own data, cache and log |
+| `-l, --location WHERE` | `last`, `home` or a `secondlife://` SLurl (default `last`) |
+| `--grid URI` | login URI (default: the Second Life main grid) |
+| `--far DISTANCE` | draw distance, 32 to 1024 m (default 64) |
+| `--bandwidth KBPS` | maximum bandwidth (default 500) |
+| `--rlva` | turn RLVa on for this session |
+| `--offline` | preview the interface without connecting |
+| `--notices` | print the copyright and dependency notices |
+
+The password and MFA code are asked for in the terminal, before the
+full-screen interface starts. The login channel is `Aurora Viewer (TUI)`,
+so these sessions are told apart from the desktop viewer's.
+
+## Keys
+
+Two modes, Helix/Vim style. No key that Zellij uses in its default
+configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
+
+**INSERT** (default, typing in the composer)
+
+- `Enter` send · `Esc` NORMAL · `Up`/`Down` sent history · `PageUp`/`PageDown` scroll
+- `/w text` whisper (10 m) · `/s text` shout (100 m) · `/me` or a leading `:` emote
+- `/3 text`, `/-999 text` script channels · `// text` the last channel used
+- `Ctrl+Space` palette: outfits, landmarks, notecards, AO sets, buffers
+
+**NORMAL**
+
+- `i` or `Enter` INSERT · `1`–`9` buffer · `[` `]` previous/next · `Tab` next unread
+- `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
+- `r` radar · `p` inspect · `a` AO and sit · `s` show/hide the sidebar
+- In the sidebar: `j`/`k` select, `h`/`l` tab, `Enter` inspect or sit, `m` IM,
+  `t` offer teleport, `w` walk to
+- `n`/`N` next/previous stand · `A` AO on/off · `S` AO sits on/off
+- `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
+- Arrows walk and turn · `+`/`-` up/down · `f` fly
+- `Ctrl+C` twice: log out and quit
+
+Slash commands: `/tp SLurl`, `/home`, `/sit name`, `/stand`, `/groundsit`,
+`/im name`, `/group name`, `/outfit name`, `/afk`, `/close`, `/quit`, `/help`.
+
+Posts longer than 1023 UTF-8 bytes are split on sentence or word boundaries
+(never inside a character), with `...` continuation markers and a 375 ms pause
+between parts; the composer shows `[1420B -> 2 parts]` while you type. An
+emote keeps its `/me` on every part.
+
+Script dialogs, text boxes, permission requests, inventory offers and
+teleport lures are queued. They never take the keyboard while the composer
+holds text: the status bar shows `Dlg: N`, and `d` opens the oldest. In a
+dialog, `1`–`9`, `0`, `a`, `b` pick buttons laid out as Second Life does
+(three columns, bottom to top); `Esc` puts it back in the queue.
+
+## Configuration
+
+`~/.config/aurora-tui/config.toml` (flat `key = value`):
+
+```toml
+account = "jane.resident"
+far = 48
+bandwidth = 300
+rlva = false
+split_delay_ms = 375
+sidebar = true
+
+[afk]
+minutes = 15           # automatic AFK after this idle time (0: never)
+reply = "Away from keyboard, back soon."
+
+# Terminal bell (\x07): Zellij marks the tab.
+[bell]
+enabled = true
+im = true
+dialog = true
+lure = true
+local_when_afk = true
+mention = true
+```
+
+`~/.config/aurora-tui/macros.toml` maps `/alias` to a line:
+
+```toml
+atk = "/3 attack"
+heal = "/3 heal"
+```
+
+## Many instances on one machine
+
+Each profile has its own `~/.local/share/aurora-tui/<profile>/` (inventory
+cache, log, `instance.lock`) and `~/.cache/aurora-tui/<profile>/`. A second
+instance of the same profile is refused; different profiles never share a
+file. The desktop viewer's single-instance D-Bus name, `auroraviewer://`
+link handler and `~/.local/share/auroraviewer` folders are never touched, so
+twelve clients start independently of each other and of a running desktop
+viewer.
+
+[`zellij-layout.kdl`](zellij-layout.kdl) opens one tab per avatar:
+
+```sh
+zellij --layout crates/aurora-tui/zellij-layout.kdl
+```
+
+### Remembered logins on a headless machine
+
+Logins are remembered in the same Secret Service entries as the desktop
+viewer (service `Aurora Viewer`, account `grid|username`; the `$1$` hash,
+never the password; MFA authorizations for 30 days). Over SSH, or on a Pi
+without a desktop, start an unlocked keyring in the session before the
+clients, for example:
+
+```sh
+eval "$(dbus-launch --sh-syntax)"
+echo -n "$KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets
+```
+
+Without a Secret Service nothing is stored, and the password is asked for at
+each login. There is no plain-text fallback.
+
+## What is sent and what is skipped
+
+- **Appearance:** the Current Outfit Folder is read at login, worn
+  attachments are restored as Firestorm does, and server-side baking is
+  requested with the COF version, so other residents see the avatar normally.
+  Saved outfits built in the desktop viewer can be worn with `o`.
+- **No visual assets:** no texture, mesh, material or sound is downloaded or
+  decoded. Object updates are kept only for radar, attachments, hover text
+  (titlers) and sitting.
+- **Interest list:** the camera sits just behind the avatar with `Far` at 64 m
+  by default; `--far 32` keeps busy regions quieter.
+- **Agent updates:** sent on any change (movement, rotation, flags) and as a
+  1 Hz keep-alive while still, by the shared `aurora-net` session.
+- **Redraws:** only on network events, key presses and a 1 Hz status tick.
+- **AO:** reads `#AO` folders and ZHAO-II/Firestorm notecards, drives
+  stands (with the cycle timer), walks, sits and ground sits by starting and
+  stopping animations on the simulator.
+- **RLVa** (with `--rlva`): the chat, emote, channel, IM, teleport and sit
+  restrictions and the `@sit`, `@unsit`, `@tpto`, `@redirchat` family.
+  Restrictions the terminal cannot honour are refused rather than claimed.
+
+## Dependency boundary
+
+```sh
+bash crates/aurora-tui/check-dependencies.sh
+```
+
+The script asks Cargo for the normal and build dependencies of `aurora-tui`
+alone, on every target, and fails on any GPU, windowing, egui, JPEG2000,
+geometry, V-HACD, audio, voice or media crate, or on `aurora-assets` with its
+`visual` feature. Workspace builds unify features, so run it on the crate
+alone. `zbus` appears only through the `keyring` Secret Service backend, as
+in the desktop viewer.
+
+The seams in the shared crates are small:
+
+- `aurora-assets`: the decoders and V-HACD moved behind a default `visual`
+  feature; the desktop viewer is unchanged.
+- `aurora-net`: `login::set_channel` and `login::channel()`, so a client can
+  name its own channel; the desktop default stays the same.
+
+`aurora-viewer` is not changed or depended on. Its AO, RLVa and outfit code
+is tied to the scene, the UI and the full `World`, so the terminal viewer
+carries compact ports of the same Firestorm rules (each file names its
+sources and their notices).
+
+## `archive/tui-chat` post-mortem
+
+The retired branch was read through its last ten commit summaries and diff
+statistics only. Nothing was merged, cherry-picked or copied. Its later fixes,
+for outfit restoration, animation transitions and precise radar positions,
+were used as regression cases to check in this design.
+
+## Tests
+
+```sh
+cargo test --workspace tui
+cargo clippy -p aurora-tui --all-targets --locked -- -D warnings
+```
+
+Never test with automated logins to the grid. Memory, idle CPU and the
+twelve-client Pi 5 budget have not been measured yet.

@@ -1,4 +1,160 @@
 language-name = English (US)
+tui-insert = INSERT
+tui-normal = NORMAL
+tui-on = on
+tui-off = off
+tui-composer = { $bytes }B -> { $parts ->
+    [one] { $parts } part
+   *[other] { $parts } parts
+    }
+tui-arguments = { $error }. Use --help.
+tui-terminal-required = An interactive terminal is required. Use --help for non-interactive options.
+tui-offline-preview = Offline preview: nothing is connected to a grid and nothing you type is sent.
+tui-help =
+    aurora-tui - terminal Second Life viewer (Aurora Viewer)
+    Usage: aurora-tui [options]
+      -a, --account NAME   account to log in as (also names the profile)
+      -p, --profile NAME   profile name, or a folder path, for its own data, cache and log
+      -l, --location WHERE last, home or a secondlife:// SLurl (default: last)
+          --grid URI       login URI (default: Second Life main grid)
+          --far DISTANCE   draw distance, 32 to 1024 (default: 64)
+          --bandwidth KBPS maximum bandwidth
+          --rlva           turn RLVa on for this session
+          --offline        preview the interface without connecting
+          --notices        print the copyright and dependency notices
+      -h, --help           show this help
+      -V, --version        show the version
+    The password and the MFA code are asked for in the terminal.
+    Settings: ~/.config/aurora-tui/config.toml and macros.toml.
+tui-keys =
+    INSERT
+      Enter send    Esc NORMAL    Up/Down history    PageUp/PageDown scroll
+      /w whisper  /s shout  /me or : emote  /N channel  // last channel
+      /tp SLurl  /home  /sit name  /stand  /groundsit  /im name
+      /group name  /outfit name  /afk  /close  /quit  /help
+      Ctrl+Space palette (outfits, landmarks, notecards, AO, buffers)
+    NORMAL
+      i or Enter INSERT    1-9 buffer    [ ] previous/next    Tab unread
+      j/k g/G PageUp/PageDown scroll    / search    c close buffer
+      r radar    p inspect    a AO and sit    s show or hide the sidebar
+      in the sidebar: j/k select, h/l tab, Enter inspect or sit,
+      m IM, t offer teleport, w walk to
+      n/N next/previous stand    A AO on/off    S AO sits on/off
+      o outfits    d dialogs    x stand up    z AFK    ? help
+      arrows walk and turn    + / - up and down    f fly
+    Ctrl+C twice: log out and quit
+tui-help-title = Keys
+tui-close-hint = Esc closes
+tui-quit-confirm = Press Ctrl+C again to log out and quit.
+tui-logging-out = Logging out…
+tui-disconnected = Disconnected: { $reason }
+tui-status-ao = AO: { $set } ▸ { $anim }
+tui-status-afk = AFK
+tui-status-offline = OFFLINE
+tui-status-dialogs = { $count ->
+    [one] { $count } dialog
+   *[other] { $count } dialogs
+    }
+tui-dialog-waiting = { $count ->
+    [one] { $count } dialog waiting: Esc then d opens it
+   *[other] { $count } dialogs waiting: Esc then d opens them
+    }
+tui-search = { $title } - search: { $query }
+tui-typing = { $names } typing…
+tui-no-last-channel = No channel used yet: // repeats the last channel.
+tui-channel-too-long = The channel number is too large.
+tui-whispers = { $name } whispers
+tui-shouts = { $name } shouts
+tui-rlva-blocked = Blocked by RLVa.
+tui-group = Group
+tui-session-failed = The session could not start: { $error }
+tui-session-closed = The session is closed.
+tui-auto-response = Automatic reply from { $name }
+tui-offline-im = Offline message: { $text }
+tui-afk-on = You are now away.
+tui-afk-off = You are back.
+tui-usage-tp = Usage: /tp Region/x/y/z or a secondlife:// SLurl
+tui-usage-im = Usage: /im part of a nearby name, or a UUID
+tui-usage-group = Usage: /group part of a group name
+tui-no-sit-target = Nothing to sit on nearby.
+tui-walking-to = Walking to { $name }
+tui-teleport-to = Teleporting to { $region }…
+tui-teleport-started = Teleport started.
+tui-teleport-finished = Teleport finished.
+tui-teleport-failed = Teleport failed: { $reason }
+tui-map-destination = { $object } offers a map destination: { $slurl }
+tui-region-restart = The region restarts in { $seconds ->
+    [one] { $seconds } second
+   *[other] { $seconds } seconds
+    }.
+tui-dialog-from = { $object } (owned by { $owner })
+tui-question = A script asks to: { $permissions }
+tui-notecard-failed = The notecard { $name } could not be read.
+tui-notecard-hint = j/k PageUp/PageDown scroll, Esc closes
+tui-offer-title = { $name } offers you an item
+tui-offer-accepted = { $name } accepted your offer.
+tui-offer-declined = { $name } declined your offer.
+tui-lure-title = { $name } offers you a teleport
+tui-lure-declined = { $name } declined your teleport offer.
+tui-lure-message = Join me!
+tui-lure-sent = Teleport offered to { $name }.
+tui-group-invite-title = { $name } invites you to a group
+tui-group-notice = Group notice from { $name }: { $text }
+tui-friendship-offered = { $name } offers you friendship.
+tui-teleport-request = { $name } asks for a teleport: { $text }
+tui-outfit-wearing = Wearing { $name }…
+tui-outfit-failed = The outfit could not be worn: { $error }
+tui-home = Home
+tui-kind-outfit = Outfit
+tui-kind-landmark = Landmark
+tui-kind-notecard = Notecard
+tui-kind-teleport = Teleport
+tui-kind-ao = AO
+tui-kind-group = Group
+tui-kind-buffer = Chat
+tui-palette = Palette
+tui-palette-hint = Type to filter, Up/Down select, Enter runs, Esc closes
+tui-no-match = No match.
+tui-menu-hint = 1-9, 0, a, b choose; x ignores; Esc keeps it for later
+tui-textbox-hint = Enter sends, Esc keeps it for later
+tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
+tui-tab-radar = Radar
+tui-tab-inspect = Inspect
+tui-tab-ao = AO
+tui-band-whisper = Whisper (10 m)
+tui-band-say = Say (20 m)
+tui-band-shout = Shout (100 m)
+tui-band-region = Region
+tui-radar-empty = Nobody nearby.
+tui-inspect-distance = { $meters } m away, { $dz } m height
+tui-inspect-sitting = Sitting
+tui-inspect-titler = Overhead text
+tui-inspect-no-titler = No overhead text.
+tui-ao-state = AO { $enabled }, sits { $sits }
+tui-ao-none = No AO set: add an #AO folder in Aurora Viewer.
+tui-sit-targets = Sit on
+tui-no-sit-targets = Nothing to sit on nearby.
+tui-buffer-local = Local
+tui-buffer-system = System
+tui-sit-target = (sit target)
+tui-not-slurl = Not a SLurl: { $slurl }
+tui-login-account = Account (username):
+tui-login-password = Password:
+tui-login-progress = Logging in { $name }…
+tui-login-network-stopped = The network thread stopped.
+tui-login-remember = Remember the password in the system keyring?
+tui-login-no-keyring = No keyring is available: the password is not remembered.
+tui-login-mfa = Authenticator code:
+tui-login-tos = Accept the Terms of Service?
+tui-login-tos-refused = The Terms of Service were not accepted.
+tui-login-continue = Continue?
+tui-login-cancelled = Login cancelled.
+tui-login-retry = Retrying in { $seconds ->
+    [one] { $seconds } second
+   *[other] { $seconds } seconds
+    } (Ctrl+C stops).
+tui-login-next-server = The login continues on { $server }. Allow it?
+tui-login-unencrypted = { $server } is not encrypted. Log in anyway?
 avatar-studio-title = Avatar Studio
 avatar-studio-pose = Pose
 avatar-studio-pose-animated = AO / In-world

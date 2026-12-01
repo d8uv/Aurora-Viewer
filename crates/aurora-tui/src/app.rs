@@ -1,0 +1,2156 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/llimprocessing.cpp, newview/llimview.cpp, newview/llviewermessage.cpp,
+//   newview/llfloaterimnearbychat.cpp, newview/llagent.cpp
+//     Copyright (C) 2001-2018, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
+//! The session as the terminal sees it: network events in, key presses in,
+//! commands out. No drawing (`ui.rs`) and no I/O (`main.rs`), so that the
+//! whole state machine runs in tests.
+//!
+//! Chat routing follows LLFloaterIMNearbyChat::sendChat (`/N` channels,
+//! whisper / shout, emotes), the IM dispatch follows
+//! LLIMProcessing::processNewMessage, and away follows LLAgent::setAFK
+//! (ANIM_AGENT_AWAY and AGENT_CONTROL_AWAY).
+
+use crate::ao::Ao;
+use crate::composer;
+use crate::config::Config;
+use crate::dialogs::{self, Answer, Kind, Queue, TEXTBOX_MAGIC, im};
+use crate::inventory::{self, Inventory};
+use crate::outfit::{self, Outfit};
+use crate::rlva::{Effect, Rlva};
+use crate::world::{self, BufferKind, Line, LineKind, World, clock};
+use aurora_i18n::tr;
+use aurora_net::{
+    AGENT_STATE_TYPING, AgentControls, ChatMessage, ChatSourceType, ChatType, InstantMessage, LoginResponse, NetCommand, NetEvent,
+    SessionMethod, control,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use glam::{Quat, Vec3};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// ANIM_AGENT_AWAY (llanimationstates.cpp).
+const AWAY_ANIM: Uuid = Uuid::from_u128(0xfd037134_85d4_f241_72c6_4f42164fedee);
+const FT_NOTECARD: i32 = 7;
+const AT_NOTECARD: i32 = 7;
+/// LLAgent's typing stop: no key for this long ends the typing animation.
+const TYPING_IDLE: Duration = Duration::from_secs(5);
+/// A held arrow key repeats faster than this; a lone press walks this long.
+const MOVE_HOLD: Duration = Duration::from_millis(400);
+const WALK_STEER: Duration = Duration::from_millis(250);
+const WALK_TIMEOUT: Duration = Duration::from_secs(60);
+const WALK_ARRIVED: f64 = 2.5;
+/// A prompt does not open over a sentence being typed, nor right after a key.
+const PROMPT_QUIET: Duration = Duration::from_secs(2);
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+const PAGE: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Insert,
+    Normal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Chat,
+    Sidebar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Radar,
+    Inspect,
+    Ao,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Outfits,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Outfit(Uuid),
+    Landmark(Uuid),
+    Home,
+    AoSet(usize),
+    Group(Uuid),
+    Notecard(Uuid),
+    Buffer(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub kind: &'static str,
+    pub label: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    None,
+    Dialog { id: u64, text: String },
+    Palette { query: String, selected: usize, filter: Filter },
+    Notecard { title: String, text: String, scroll: usize },
+    Help,
+}
+
+/// How a line typed in Local is sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planned {
+    pub channel: i32,
+    pub chat_type: ChatType,
+    pub emote: bool,
+    /// The text without `/me ` when `emote`.
+    pub body: String,
+}
+
+/// LLFloaterIMNearbyChat::stripChannelNumber and the whisper / shout
+/// prefixes, plus the sidekick's `:` emote and `//` repeat shorthands.
+pub fn plan_local(text: &str, last_channel: i32) -> Result<Planned, String> {
+    let mut chat_type = ChatType::Normal;
+    let mut channel = 0;
+    let mut rest = text;
+    if let Some(r) = rest.strip_prefix("::") {
+        return Ok(Planned {
+            channel,
+            chat_type,
+            emote: false,
+            body: format!(":{r}"),
+        });
+    }
+    if let Some(r) = rest.strip_prefix(':') {
+        return Ok(Planned {
+            channel,
+            chat_type,
+            emote: true,
+            body: r.trim_start().to_owned(),
+        });
+    }
+    if let Some(r) = rest.strip_prefix("//") {
+        if last_channel == 0 {
+            return Err(tr!("tui-no-last-channel").to_owned());
+        }
+        channel = last_channel;
+        rest = r.trim_start();
+    } else if let Some(r) = rest.strip_prefix("/w ") {
+        chat_type = ChatType::Whisper;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("/s ") {
+        chat_type = ChatType::Shout;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('/') {
+        let digits = r.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(r.len());
+        if digits > 0
+            && let Ok(n) = r[..digits].parse::<i32>()
+        {
+            channel = n;
+            rest = r[digits..].trim_start();
+        }
+    }
+    if channel == 0
+        && let Some(r) = rest.strip_prefix("/me ").or_else(|| rest.strip_prefix("/me'"))
+    {
+        let body = if rest.starts_with("/me'") { format!("'{r}") } else { r.to_owned() };
+        return Ok(Planned {
+            channel,
+            chat_type,
+            emote: true,
+            body,
+        });
+    }
+    Ok(Planned {
+        channel,
+        chat_type,
+        emote: false,
+        body: rest.to_owned(),
+    })
+}
+
+/// LLIMModel::computeSessionID for a one-to-one IM.
+pub fn p2p_session(a: Uuid, b: Uuid) -> Uuid {
+    let (a, b) = (a.as_u128(), b.as_u128());
+    Uuid::from_u128(a ^ b)
+}
+
+/// Case-insensitive subsequence match; lower is better.
+pub fn fuzzy(query: &str, label: &str) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label: Vec<char> = label.to_lowercase().chars().collect();
+    let mut pos = 0;
+    let mut first = None;
+    let mut gaps = 0;
+    for q in query.to_lowercase().chars() {
+        let found = label[pos..].iter().position(|c| *c == q)?;
+        gaps += found;
+        first.get_or_insert(pos + found);
+        pos += found + 1;
+    }
+    Some(first.unwrap_or(0) * 4 + gaps)
+}
+
+/// LSL permission names for a ScriptQuestion (protocol identifiers).
+pub fn permission_names(questions: i32) -> String {
+    const NAMES: [(i32, &str); 12] = [
+        (0x2, "PERMISSION_DEBIT"),
+        (0x4, "PERMISSION_TAKE_CONTROLS"),
+        (0x10, "PERMISSION_TRIGGER_ANIMATION"),
+        (0x20, "PERMISSION_ATTACH"),
+        (0x80, "PERMISSION_CHANGE_LINKS"),
+        (0x400, "PERMISSION_TRACK_CAMERA"),
+        (0x800, "PERMISSION_CONTROL_CAMERA"),
+        (0x1000, "PERMISSION_TELEPORT"),
+        (0x2000, "PERMISSION_EXPERIENCE"),
+        (0x4000, "PERMISSION_SILENT_ESTATE_MANAGEMENT"),
+        (0x8000, "PERMISSION_OVERRIDE_ANIMATIONS"),
+        (0x10000, "PERMISSION_RETURN_OBJECTS"),
+    ];
+    NAMES
+        .iter()
+        .filter(|(bit, _)| questions & bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub struct App {
+    pub world: World,
+    pub inv: Inventory,
+    pub ao: Ao,
+    pub outfit: Outfit,
+    pub rlva: Rlva,
+    pub dialogs: Queue,
+    pub config: Config,
+    pub mode: Mode,
+    pub focus: Focus,
+    pub tab: Tab,
+    pub sidebar: bool,
+    pub overlay: Overlay,
+    pub search: Option<String>,
+    pub searching: bool,
+    pub current: usize,
+    /// Transcript lines scrolled up from the bottom.
+    pub scroll: usize,
+    pub input: String,
+    /// Byte index into `input`, on a char boundary.
+    pub cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    draft: String,
+    pub selected: usize,
+    pub inspect: Option<Uuid>,
+    pub last_channel: i32,
+    pub out: Vec<NetCommand>,
+    paced: VecDeque<(Instant, NetCommand)>,
+    pub bell: bool,
+    pub dirty: bool,
+    pub quit: bool,
+    pub offline: bool,
+    quitting: Option<Instant>,
+    quit_armed: Option<Instant>,
+    pub afk: bool,
+    afk_auto: bool,
+    afk_replied: HashSet<Uuid>,
+    last_input: Instant,
+    typing: Option<Instant>,
+    im_typing: Option<(Uuid, Instant)>,
+    pub ping: u32,
+    pub groups: HashMap<Uuid, String>,
+    group_queue: HashMap<Uuid, Vec<String>>,
+    joined: HashSet<Uuid>,
+    yaw: f32,
+    pub flying: bool,
+    move_flags: u32,
+    move_until: Option<Instant>,
+    pub walk_to: Option<(Uuid, Instant)>,
+    teleports: HashMap<Uuid, Vec3>,
+    notecards: HashMap<Uuid, String>,
+    asked_items: HashSet<Uuid>,
+    handshake: bool,
+    my_names: Vec<String>,
+}
+
+impl App {
+    pub fn new(login: &LoginResponse, config: Config, rlva: bool, now: Instant) -> App {
+        let agent = login.agent_id;
+        let mut world = World::new(agent);
+        world.main_region(login.region_handle());
+        let skeleton = aurora_net::inventory::parse_skeleton(&login.raw["inventory-skeleton"]);
+        let first = login.first_name.clone();
+        let username = if login.last_name.is_empty() || login.last_name == "Resident" {
+            first.to_lowercase()
+        } else {
+            format!("{}.{}", first.to_lowercase(), login.last_name.to_lowercase())
+        };
+        world.set_name(agent, first.clone(), username.clone());
+        let mut app = App {
+            world,
+            inv: Inventory::new(login.inventory_root, skeleton),
+            ao: Ao::new(true),
+            outfit: Outfit::new(agent),
+            rlva: Rlva::new(rlva || config.rlva),
+            dialogs: Queue::default(),
+            sidebar: config.show_sidebar,
+            config,
+            mode: Mode::Insert,
+            focus: Focus::Chat,
+            tab: Tab::Radar,
+            overlay: Overlay::None,
+            search: None,
+            searching: false,
+            current: 0,
+            scroll: 0,
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_pos: None,
+            draft: String::new(),
+            selected: 0,
+            inspect: None,
+            last_channel: 0,
+            out: Vec::new(),
+            paced: VecDeque::new(),
+            bell: false,
+            dirty: true,
+            quit: false,
+            offline: false,
+            quitting: None,
+            quit_armed: None,
+            afk: false,
+            afk_auto: false,
+            afk_replied: HashSet::new(),
+            last_input: now,
+            typing: None,
+            im_typing: None,
+            ping: 0,
+            groups: HashMap::new(),
+            group_queue: HashMap::new(),
+            joined: HashSet::new(),
+            yaw: login.look_at.y.atan2(login.look_at.x),
+            flying: false,
+            move_flags: 0,
+            move_until: None,
+            walk_to: None,
+            teleports: HashMap::new(),
+            notecards: HashMap::new(),
+            asked_items: HashSet::new(),
+            handshake: false,
+            my_names: vec![first, username],
+        };
+        // The sidekick only needs the agent's own region: neighbours bring
+        // objects and avatars nobody can see from a terminal.
+        app.out.push(NetCommand::RefuseNeighbourRegions(true));
+        if !login.message.trim().is_empty() {
+            app.system(login.message.trim().to_owned());
+        }
+        app.fetch_folders();
+        app
+    }
+
+    pub fn agent(&self) -> Uuid {
+        self.world.agent
+    }
+
+    fn system(&mut self, text: impl Into<String>) {
+        self.world.system(text, self.current);
+        self.dirty = true;
+    }
+
+    fn push_line(&mut self, buffer: usize, line: Line) {
+        let focused = buffer == self.current;
+        if focused && self.scroll > 0 {
+            self.scroll += 1;
+        }
+        self.world.buffers[buffer].push(line, focused);
+        self.dirty = true;
+    }
+
+    fn line(who: String, text: String, kind: LineKind, mention: bool) -> Line {
+        Line {
+            time: clock(),
+            who,
+            text,
+            kind,
+            mention,
+        }
+    }
+
+    // ---- inventory -------------------------------------------------------
+
+    /// The folders the sidekick lists: AO sets, landmarks, notecards and the
+    /// saved outfits, fetched as their parents arrive.
+    fn fetch_folders(&mut self) {
+        let mut want = crate::ao::wanted_folders(&self.inv);
+        fn tree(inv: &Inventory, folder: Uuid, depth: u8, out: &mut Vec<Uuid>) {
+            out.push(folder);
+            if depth > 0 {
+                for f in inv.subfolders(folder) {
+                    tree(inv, f.id, depth - 1, out);
+                }
+            }
+        }
+        for (folder_type, depth) in [
+            (inventory::FT_LANDMARK, 3),
+            (FT_NOTECARD, 2),
+            (inventory::FT_MY_OUTFITS, 0),
+            (inventory::FT_CURRENT_OUTFIT, 0),
+        ] {
+            if let Some(f) = self.inv.find_typed(folder_type) {
+                tree(&self.inv, f, depth, &mut want);
+            }
+        }
+        let folders = self.inv.want(want);
+        if !folders.is_empty() {
+            self.out.push(NetCommand::FetchInventory {
+                folders,
+                owner: self.agent(),
+                library: false,
+            });
+        }
+    }
+
+    fn after_inventory(&mut self, now: Instant) {
+        let (sets, missing) = crate::ao::discover(&self.inv);
+        if sets != self.ao.sets {
+            self.ao.set_sets(sets);
+            let changes = self.ao.update(now, None);
+            self.animate(changes);
+        }
+        let items: Vec<Uuid> = missing.into_iter().filter(|id| self.asked_items.insert(*id)).collect();
+        if !items.is_empty() {
+            self.out.push(NetCommand::FetchItems {
+                items,
+                owner: self.agent(),
+            });
+        }
+        self.fetch_folders();
+        if let Some(outfit) = self.outfit.waiting_outfit() {
+            self.wear(outfit);
+        }
+        self.dirty = true;
+    }
+
+    fn animate(&mut self, changes: Vec<(Uuid, bool)>) {
+        if !changes.is_empty() {
+            self.out.push(NetCommand::AgentAnimationChanges { changes });
+        }
+    }
+
+    fn wear(&mut self, outfit: Uuid) {
+        match self.outfit.wear(&mut self.inv, outfit) {
+            Ok(cmds) => self.out.extend(cmds),
+            Err(e) => {
+                self.outfit.wearing = None;
+                self.system(tr!("tui-outfit-failed", error = e));
+            }
+        }
+    }
+
+    // ---- palette ---------------------------------------------------------
+
+    pub fn entries(&self, filter: Filter) -> Vec<Entry> {
+        let mut out: Vec<Entry> = outfit::saved_outfits(&self.inv)
+            .into_iter()
+            .map(|(id, name)| Entry {
+                kind: tr!("tui-kind-outfit"),
+                label: name,
+                action: Action::Outfit(id),
+            })
+            .collect();
+        if filter == Filter::Outfits {
+            return out;
+        }
+        let mut items = Vec::new();
+        for (folder_type, wanted) in [(inventory::FT_LANDMARK, inventory::AT_LANDMARK), (FT_NOTECARD, AT_NOTECARD)] {
+            let Some(folder) = self.inv.find_typed(folder_type) else { continue };
+            items.clear();
+            self.inv.walk_items(folder, &mut items);
+            let mut seen = HashSet::new();
+            for id in &items {
+                let Some(item) = self.inv.original(*id) else { continue };
+                if item.asset_type != wanted || !seen.insert(item.id) {
+                    continue;
+                }
+                out.push(if wanted == inventory::AT_LANDMARK {
+                    Entry {
+                        kind: tr!("tui-kind-landmark"),
+                        label: item.name.clone(),
+                        action: Action::Landmark(item.asset_id),
+                    }
+                } else {
+                    Entry {
+                        kind: tr!("tui-kind-notecard"),
+                        label: item.name.clone(),
+                        action: Action::Notecard(item.id),
+                    }
+                });
+            }
+        }
+        out.push(Entry {
+            kind: tr!("tui-kind-teleport"),
+            label: tr!("tui-home").to_owned(),
+            action: Action::Home,
+        });
+        for (i, set) in self.ao.sets.iter().enumerate() {
+            out.push(Entry {
+                kind: tr!("tui-kind-ao"),
+                label: set.name.clone(),
+                action: Action::AoSet(i),
+            });
+        }
+        let mut groups: Vec<_> = self.groups.iter().collect();
+        groups.sort_by(|a, b| a.1.cmp(b.1));
+        for (id, name) in groups {
+            out.push(Entry {
+                kind: tr!("tui-kind-group"),
+                label: name.clone(),
+                action: Action::Group(*id),
+            });
+        }
+        for (i, b) in self.world.buffers.iter().enumerate() {
+            out.push(Entry {
+                kind: tr!("tui-kind-buffer"),
+                label: b.title.clone(),
+                action: Action::Buffer(i),
+            });
+        }
+        out
+    }
+
+    pub fn palette_matches(&self, query: &str, filter: Filter) -> Vec<Entry> {
+        let mut scored: Vec<(usize, Entry)> = self
+            .entries(filter)
+            .into_iter()
+            .filter_map(|e| fuzzy(query, &e.label).map(|s| (s, e)))
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+        scored.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn run_action(&mut self, action: Action, now: Instant) {
+        match action {
+            Action::Outfit(id) => {
+                self.system(tr!(
+                    "tui-outfit-wearing",
+                    name = self.inv.folders.get(&id).map_or_else(String::new, |f| f.name.clone())
+                ));
+                self.wear(id);
+            }
+            Action::Landmark(asset) => {
+                if self.rlva.can_teleport() {
+                    self.out.push(NetCommand::TeleportLandmark(asset));
+                } else {
+                    self.system(tr!("tui-rlva-blocked"));
+                }
+            }
+            Action::Home => {
+                self.command("home", "", now);
+            }
+            Action::AoSet(i) => {
+                let changes = self.ao.select(now, i);
+                self.animate(changes);
+            }
+            Action::Group(id) => self.open_group(id),
+            Action::Notecard(item) => {
+                if let Some(it) = self.inv.items.get(&item).cloned() {
+                    self.notecards.insert(it.id, it.name.clone());
+                    self.out.push(NetCommand::PreviewInventoryItem(it));
+                }
+            }
+            Action::Buffer(i) => self.switch(i),
+        }
+    }
+
+    // ---- buffers ---------------------------------------------------------
+
+    pub fn switch(&mut self, index: usize) {
+        if index >= self.world.buffers.len() {
+            return;
+        }
+        if index != self.current {
+            self.stop_typing();
+        }
+        self.current = index;
+        self.scroll = 0;
+        let b = &mut self.world.buffers[index];
+        b.unread = false;
+        b.mention = false;
+        self.dirty = true;
+    }
+
+    fn cycle_unread(&mut self, forward: bool) {
+        let n = self.world.buffers.len();
+        for step in 1..n {
+            let i = if forward {
+                (self.current + step) % n
+            } else {
+                (self.current + n - step) % n
+            };
+            if self.world.buffers[i].unread {
+                self.switch(i);
+                return;
+            }
+        }
+    }
+
+    fn im_buffer(&mut self, to: Uuid) -> usize {
+        let title = self.world.name_of(to);
+        self.world.ask_name(to);
+        let agent = self.agent();
+        let i = self.world.buffer(BufferKind::Im(to), || title);
+        self.world.buffers[i].session = p2p_session(agent, to);
+        i
+    }
+
+    fn open_group(&mut self, group: Uuid) {
+        let title = self.groups.get(&group).cloned().unwrap_or_else(|| tr!("tui-group").to_owned());
+        let i = self.world.buffer(BufferKind::Session(group), || title);
+        self.world.buffers[i].session = group;
+        self.join(group);
+        self.switch(i);
+    }
+
+    /// LLIMModel::startSession for a group: IM_SESSION_GROUP_START, then
+    /// the server's ChatterBoxSessionStartReply.
+    fn join(&mut self, group: Uuid) {
+        if self.joined.contains(&group) || self.group_queue.contains_key(&group) {
+            return;
+        }
+        self.group_queue.insert(group, Vec::new());
+        self.out.push(NetCommand::SendImDialog {
+            to: group,
+            dialog: im::SESSION_GROUP_START,
+            id: group,
+            message: String::new(),
+            bucket: Vec::new(),
+        });
+    }
+
+    fn close_buffer(&mut self) {
+        let kind = self.world.buffers[self.current].kind;
+        match kind {
+            BufferKind::Local | BufferKind::System => return,
+            BufferKind::Session(s) => {
+                self.out.push(NetCommand::SendImDialog {
+                    to: s,
+                    dialog: im::SESSION_LEAVE,
+                    id: s,
+                    message: String::new(),
+                    bucket: Vec::new(),
+                });
+                self.joined.remove(&s);
+                self.group_queue.remove(&s);
+            }
+            BufferKind::Im(_) => {}
+        }
+        self.stop_typing();
+        self.world.buffers.remove(self.current);
+        let next = self.current.min(self.world.buffers.len() - 1);
+        self.current = usize::MAX;
+        self.switch(next);
+    }
+
+    // ---- network ---------------------------------------------------------
+
+    pub fn on_net(&mut self, event: NetEvent, now: Instant) {
+        self.dirty = true;
+        match event {
+            NetEvent::RegionHandshake(info) => {
+                self.world.set_region_name(info.handle, &info.name);
+                if info.handle == self.world.region {
+                    self.handshake = true;
+                }
+            }
+            NetEvent::MainRegionChanged { handle } => {
+                self.world.main_region(handle);
+                self.walk_to = None;
+            }
+            NetEvent::AgentMovementComplete { position, .. } => self.world.position = position,
+            NetEvent::ObjectUpdates { handle, objects } => self.world.object_updates(handle, &objects),
+            NetEvent::TerseUpdates { handle, updates } => {
+                for u in &updates {
+                    self.world.terse(handle, u.local_id, u.position);
+                }
+            }
+            NetEvent::ObjectsKilled { handle, local_ids } => {
+                for id in self.world.killed(handle, &local_ids) {
+                    self.rlva.forget(id);
+                }
+            }
+            NetEvent::CoarseLocations { handle, positions } => self.world.coarse(handle, &positions),
+            NetEvent::NearbyTyping { avatar, typing } => self.world.set_typing(avatar, typing),
+            NetEvent::Chat(m) => self.on_chat(m, now),
+            NetEvent::InstantMessage(m) => self.on_im(m),
+            NetEvent::SessionInvite(inv) => {
+                let first = !self.joined.contains(&inv.session);
+                let title = if inv.session_name.is_empty() {
+                    self.groups.get(&inv.session).cloned().unwrap_or_else(|| inv.from_name.clone())
+                } else {
+                    inv.session_name.clone()
+                };
+                let i = self.world.buffer(BufferKind::Session(inv.session), || title);
+                self.world.buffers[i].session = inv.session;
+                if first {
+                    // LLIMMgr::processAgentListUpdates / on_session_invite.
+                    self.out.push(NetCommand::ChatSession {
+                        method: SessionMethod::AcceptInvitation,
+                        session: inv.session,
+                    });
+                    self.out.push(NetCommand::ChatSession {
+                        method: SessionMethod::FetchHistory,
+                        session: inv.session,
+                    });
+                    self.joined.insert(inv.session);
+                }
+                if inv.from != self.agent() && !inv.message.is_empty() {
+                    let mention = world::mentions(&inv.message, &self.my_names);
+                    let (text, kind) = Self::emote_split(&inv.message);
+                    self.push_line(i, Self::line(inv.from_name.clone(), text, kind, mention));
+                    self.ring_mention(mention);
+                }
+            }
+            NetEvent::SessionStarted {
+                session, success, error, ..
+            } => {
+                let queued = self.group_queue.remove(&session).unwrap_or_default();
+                if success {
+                    self.joined.insert(session);
+                    for text in queued {
+                        self.send_session(session, &text, now);
+                    }
+                } else {
+                    self.system(tr!("tui-session-failed", error = error));
+                }
+            }
+            NetEvent::SessionClosed { session, reason } => {
+                self.joined.remove(&session);
+                if let Some(i) = self.world.find(BufferKind::Session(session)) {
+                    let text = if reason.is_empty() {
+                        tr!("tui-session-closed").to_owned()
+                    } else {
+                        reason
+                    };
+                    self.push_line(i, Self::line(String::new(), text, LineKind::System, false));
+                }
+            }
+            NetEvent::Groups(groups) => {
+                for g in groups {
+                    self.groups.insert(g.id, g.name);
+                }
+            }
+            NetEvent::GroupDropped(id) => {
+                self.groups.remove(&id);
+            }
+            NetEvent::Names(names) => {
+                for (id, first, last) in names {
+                    if self.world.names.contains_key(&id) {
+                        continue;
+                    }
+                    let resident = last.is_empty() || last == "Resident";
+                    let display = if resident { first.clone() } else { format!("{first} {last}") };
+                    let username = if resident {
+                        first.to_lowercase()
+                    } else {
+                        format!("{}.{}", first.to_lowercase(), last.to_lowercase())
+                    };
+                    self.world.set_name(id, display, username);
+                }
+            }
+            NetEvent::DisplayNames { names, .. } => {
+                for n in names {
+                    self.world.set_name(n.id, n.display_name, n.username);
+                }
+            }
+            NetEvent::TeleportStarted { .. } => self.system(tr!("tui-teleport-started")),
+            NetEvent::TeleportProgress { message, .. } if !message.is_empty() => self.system(message),
+            NetEvent::TeleportFinished { .. } => {
+                self.walk_to = None;
+                self.system(tr!("tui-teleport-finished"));
+            }
+            NetEvent::TeleportRegionResolved { request, result } => {
+                let Some(position) = self.teleports.remove(&request) else { return };
+                match result {
+                    Ok(handle) => self.out.push(NetCommand::TeleportTo {
+                        handle,
+                        position,
+                        look_at: Vec3::X,
+                    }),
+                    Err(e) => self.system(tr!("tui-teleport-failed", reason = e)),
+                }
+            }
+            NetEvent::TeleportFailed { reason, .. } => self.system(tr!("tui-teleport-failed", reason = reason)),
+            NetEvent::ScriptTeleportRequest {
+                object_name,
+                region,
+                position,
+                ..
+            } => {
+                self.system(tr!(
+                    "tui-map-destination",
+                    object = object_name,
+                    slurl = format!(
+                        "secondlife:///app/teleport/{}/{}/{}/{}",
+                        region.replace(' ', "%20"),
+                        position.x as i32,
+                        position.y as i32,
+                        position.z as i32
+                    )
+                ));
+            }
+            NetEvent::Alert { message } => self.system(message),
+            NetEvent::RegionRestart(notice) => {
+                self.system(tr!("tui-region-restart", seconds = notice.seconds));
+                self.bell = true;
+            }
+            NetEvent::Disconnected { reason, .. } => {
+                self.offline = true;
+                self.system(tr!("tui-disconnected", reason = reason));
+                self.bell = true;
+            }
+            NetEvent::LoggedOut => {
+                self.offline = true;
+                self.quit = true;
+            }
+            NetEvent::ScriptDialog {
+                sender,
+                object_id,
+                object_name,
+                owner_name,
+                message,
+                channel,
+                buttons,
+                ..
+            } => {
+                let kind = if buttons.len() == 1 && buttons[0] == TEXTBOX_MAGIC {
+                    Kind::TextBox {
+                        sender,
+                        object: object_id,
+                        channel,
+                    }
+                } else {
+                    Kind::Menu {
+                        sender,
+                        object: object_id,
+                        channel,
+                        buttons,
+                    }
+                };
+                let title = tr!("tui-dialog-from", object = object_name, owner = owner_name);
+                self.prompt(title, message, kind, self.config.bell.dialog, now);
+            }
+            NetEvent::ScriptQuestion {
+                task_id,
+                item_id,
+                object_name,
+                owner_name,
+                questions,
+                region,
+                ..
+            } => {
+                let title = tr!("tui-dialog-from", object = object_name, owner = owner_name);
+                let body = tr!("tui-question", permissions = permission_names(questions));
+                let kind = Kind::Question {
+                    task: task_id,
+                    item: item_id,
+                    questions,
+                    region,
+                };
+                self.prompt(title, body, kind, self.config.bell.dialog, now);
+            }
+            NetEvent::AvatarAnimations { avatar, anims, .. } if avatar == self.agent() => {
+                let ids: Vec<Uuid> = anims.iter().map(|(id, _)| *id).collect();
+                let changes = self.ao.update(now, Some(&ids));
+                self.animate(changes);
+            }
+            NetEvent::InventoryContents(contents) => {
+                self.inv.apply_contents(&contents);
+                self.after_inventory(now);
+            }
+            NetEvent::InventoryUpdated { folders, items, .. } => {
+                self.inv.apply_folders(&folders);
+                self.inv.apply_items(&items);
+                self.after_inventory(now);
+            }
+            NetEvent::InventoryItems(items) => {
+                self.inv.apply_items(&items);
+                self.after_inventory(now);
+            }
+            NetEvent::OutfitUpdated { request, result } => {
+                if let Ok(contents) = &result {
+                    self.inv.apply_contents(contents);
+                }
+                let worn = self.world.worn_items();
+                match self.outfit.outfit_updated(&self.inv, request, &result, &worn) {
+                    Ok(cmds) => self.out.extend(cmds),
+                    Err(e) => self.system(tr!("tui-outfit-failed", error = e)),
+                }
+            }
+            NetEvent::InventoryPreview { item, result, .. } => {
+                let Some(title) = self.notecards.remove(&item) else { return };
+                match result.ok().and_then(|data| aurora_net::land::notecard_text(&data)) {
+                    Some(text) => self.overlay = Overlay::Notecard { title, text, scroll: 0 },
+                    None => self.system(tr!("tui-notecard-failed", name = title)),
+                }
+            }
+            NetEvent::Appearance(a) if a.avatar_id == self.agent() => self.outfit.received_cof_version = a.cof_version,
+            NetEvent::AppearanceRequestResult { success, expected, .. } => {
+                let cmds = self.outfit.bake_result(success, expected);
+                self.out.extend(cmds);
+            }
+            _ => self.dirty = false,
+        }
+    }
+
+    fn emote_split(text: &str) -> (String, LineKind) {
+        match text.strip_prefix("/me") {
+            Some(rest) if rest.starts_with(' ') || rest.starts_with('\'') => (rest.trim_start_matches(' ').to_owned(), LineKind::Emote),
+            _ => (text.to_owned(), LineKind::Say),
+        }
+    }
+
+    fn ring_mention(&mut self, mention: bool) {
+        if mention && self.config.bell.mention {
+            self.bell = true;
+        }
+    }
+
+    fn on_chat(&mut self, m: ChatMessage, now: Instant) {
+        match m.chat_type {
+            ChatType::StartTyping => return self.world.set_typing(m.source_id, true),
+            ChatType::StopTyping => return self.world.set_typing(m.source_id, false),
+            _ => {}
+        }
+        if m.chat_type == ChatType::OwnerSay && m.message.starts_with('@') {
+            let sitting = self.world.sitting_on();
+            if let Some(effects) = self.rlva.handle(m.source_id, &m.message, sitting) {
+                self.apply_rlva(effects, now);
+                return;
+            }
+        }
+        if m.source_type == ChatSourceType::Agent {
+            self.world.set_typing(m.source_id, false);
+            self.world.ask_name(m.source_id);
+        }
+        let ours = m.source_id == self.agent();
+        let name = match m.source_type {
+            ChatSourceType::Agent if self.world.names.contains_key(&m.source_id) => self.world.name_of(m.source_id),
+            _ => m.from_name.clone(),
+        };
+        let (text, mut kind) = Self::emote_split(&m.message);
+        if ours && kind == LineKind::Say {
+            kind = LineKind::Own;
+        }
+        match (m.source_type, m.chat_type) {
+            (ChatSourceType::System, _) | (_, ChatType::Debug) => kind = LineKind::System,
+            (ChatSourceType::Object, ChatType::OwnerSay) => kind = LineKind::OwnerSay,
+            (ChatSourceType::Object, _) if kind == LineKind::Say => kind = LineKind::Object,
+            _ => {}
+        }
+        let who = match m.chat_type {
+            ChatType::Whisper if kind != LineKind::Emote => tr!("tui-whispers", name = name),
+            ChatType::Shout if kind != LineKind::Emote => tr!("tui-shouts", name = name),
+            _ => name,
+        };
+        let mention = !ours && world::mentions(&text, &self.my_names);
+        self.push_line(0, Self::line(who, text, kind, mention));
+        self.ring_mention(mention);
+        if !ours && self.afk && self.config.bell.local_when_afk {
+            self.bell = true;
+        }
+    }
+
+    fn on_im(&mut self, m: InstantMessage) {
+        let from = m.from_agent_id;
+        let me = self.agent();
+        match m.dialog {
+            im::TYPING_START | im::TYPING_STOP => {
+                if let Some(i) = self.world.find(BufferKind::Im(from)) {
+                    self.world.buffers[i].typing = m.dialog == im::TYPING_START;
+                }
+            }
+            im::NOTHING_SPECIAL | im::BUSY_AUTO_RESPONSE if !m.from_group => {
+                if from.is_nil() || m.from_name == "Second Life" {
+                    return self.system(m.message);
+                }
+                let i = self.im_buffer(from);
+                self.world.buffers[i].typing = false;
+                self.world.buffers[i].session = m.session_id;
+                let (text, kind) = Self::emote_split(&m.message);
+                let (who, kind) = if m.dialog == im::BUSY_AUTO_RESPONSE {
+                    (tr!("tui-auto-response", name = m.from_name.clone()), LineKind::System)
+                } else {
+                    (m.from_name.clone(), kind)
+                };
+                let text = if m.offline { tr!("tui-offline-im", text = text) } else { text };
+                self.push_line(i, Self::line(who, text, kind, true));
+                if self.config.bell.im {
+                    self.bell = true;
+                }
+                if m.dialog == im::NOTHING_SPECIAL
+                    && self.afk
+                    && !m.offline
+                    && !self.config.afk_reply.is_empty()
+                    && self.afk_replied.insert(from)
+                {
+                    self.out.push(NetCommand::ImReply {
+                        to: from,
+                        message: self.config.afk_reply.clone(),
+                        busy: true,
+                        offline: false,
+                    });
+                }
+            }
+            im::SESSION_SEND | im::NOTHING_SPECIAL => {
+                if from == me {
+                    return;
+                }
+                let session = m.session_id;
+                self.joined.insert(session);
+                let title = self.groups.get(&session).cloned().unwrap_or_else(|| {
+                    // The bucket holds the session name (LLIMProcessing).
+                    String::from_utf8_lossy(&m.binary_bucket).trim_end_matches('\0').to_owned()
+                });
+                let i = self.world.buffer(BufferKind::Session(session), || title);
+                self.world.buffers[i].session = session;
+                let mention = world::mentions(&m.message, &self.my_names);
+                let (text, kind) = Self::emote_split(&m.message);
+                self.push_line(i, Self::line(m.from_name.clone(), text, kind, mention));
+                self.ring_mention(mention);
+            }
+            im::FROM_TASK => {
+                let line = Self::line(m.from_name.clone(), m.message, LineKind::Object, false);
+                self.push_line(0, line);
+            }
+            im::MESSAGEBOX | im::CONSOLE_AND_CHAT_HISTORY => self.system(m.message),
+            im::INVENTORY_OFFERED | im::TASK_INVENTORY_OFFERED => {
+                let task = m.dialog == im::TASK_INVENTORY_OFFERED;
+                let asset_type = if task {
+                    m.binary_bucket.first().map_or(-1, |b| *b as i8)
+                } else {
+                    dialogs::offered_object(&m.binary_bucket).map_or(-1, |(t, _)| t)
+                };
+                let title = tr!("tui-offer-title", name = m.from_name.clone());
+                let kind = Kind::Offer {
+                    from,
+                    transaction: m.session_id,
+                    task,
+                    asset_type,
+                };
+                self.prompt(title, m.message, kind, self.config.bell.im, Instant::now());
+            }
+            im::LURE_USER | im::GODLIKE_LURE_USER => {
+                let title = tr!("tui-lure-title", name = m.from_name.clone());
+                let kind = Kind::Lure {
+                    from,
+                    lure: m.session_id,
+                    godlike: m.dialog == im::GODLIKE_LURE_USER,
+                };
+                self.prompt(title, m.message, kind, self.config.bell.lure, Instant::now());
+            }
+            im::GROUP_INVITATION => {
+                let title = tr!("tui-group-invite-title", name = m.from_name.clone());
+                let kind = Kind::GroupInvite {
+                    group: from,
+                    transaction: m.session_id,
+                };
+                self.prompt(title, m.message, kind, self.config.bell.im, Instant::now());
+            }
+            im::GROUP_NOTICE => self.system(tr!("tui-group-notice", name = m.from_name, text = m.message)),
+            im::INVENTORY_ACCEPTED => self.system(tr!("tui-offer-accepted", name = m.from_name)),
+            im::INVENTORY_DECLINED => self.system(tr!("tui-offer-declined", name = m.from_name)),
+            im::LURE_DECLINED => self.system(tr!("tui-lure-declined", name = m.from_name)),
+            im::FRIENDSHIP_OFFERED => self.system(tr!("tui-friendship-offered", name = m.from_name)),
+            im::TELEPORT_REQUEST => self.system(tr!("tui-teleport-request", name = m.from_name, text = m.message)),
+            other => log::debug!("IM dialog {other} from {from} ignored"),
+        }
+    }
+
+    /// A prompt opens at once only when nothing is being typed; otherwise
+    /// it waits in the queue behind the `[Dlg: N]` indicator.
+    fn prompt(&mut self, title: String, body: String, kind: Kind, bell: bool, now: Instant) {
+        let id = self.dialogs.push(title, body, kind);
+        if bell {
+            self.bell = true;
+        }
+        let quiet = self.input.is_empty() && now.saturating_duration_since(self.last_input) >= PROMPT_QUIET;
+        if quiet && self.overlay == Overlay::None {
+            self.overlay = Overlay::Dialog { id, text: String::new() };
+        }
+        self.dirty = true;
+    }
+
+    fn apply_rlva(&mut self, effects: Vec<Effect>, now: Instant) {
+        for e in effects {
+            match e {
+                Effect::Reply { channel, text } => self.out.push(NetCommand::ChatReply { message: text, channel }),
+                Effect::Sit(target) => self.out.push(NetCommand::RequestSit {
+                    handle: self.world.region,
+                    target,
+                    offset: Vec3::ZERO,
+                }),
+                Effect::Unsit => self.out.push(NetCommand::OneShotControl(control::STAND_UP)),
+                Effect::Teleport { x, y, z } => {
+                    let (ox, oy) = ((x / 256.0).floor() * 256.0, (y / 256.0).floor() * 256.0);
+                    self.out.push(NetCommand::TeleportTo {
+                        handle: aurora_net::origin_to_handle(ox as u32, oy as u32),
+                        position: Vec3::new((x - ox) as f32, (y - oy) as f32, z as f32),
+                        look_at: Vec3::X,
+                    });
+                }
+            }
+        }
+        let _ = now;
+    }
+
+    // ---- sending ---------------------------------------------------------
+
+    /// Sends the first command now and paces the rest, so that the parts of
+    /// a long post arrive in order.
+    fn send_paced(&mut self, cmds: Vec<NetCommand>, now: Instant) {
+        let delay = Duration::from_millis(self.config.split_delay_ms);
+        let mut at = self.paced.back().map_or(now, |(t, _)| *t + delay);
+        for (i, cmd) in cmds.into_iter().enumerate() {
+            if i == 0 && self.paced.is_empty() {
+                self.out.push(cmd);
+                at = now + delay;
+                continue;
+            }
+            self.paced.push_back((at, cmd));
+            at += delay;
+        }
+    }
+
+    fn chat(&mut self, channel: i32, chat_type: ChatType, parts: Vec<String>, now: Instant) {
+        let cmds = parts
+            .into_iter()
+            .map(|message| NetCommand::Chat {
+                message,
+                channel,
+                chat_type,
+            })
+            .collect();
+        self.send_paced(cmds, now);
+    }
+
+    fn send_local(&mut self, text: &str, now: Instant) {
+        let plan = match plan_local(text, self.last_channel) {
+            Ok(p) => p,
+            Err(e) => return self.system(e),
+        };
+        if plan.body.trim().is_empty() {
+            return;
+        }
+        if plan.channel != 0 {
+            if !self.rlva.can_send_channel(plan.channel) {
+                return self.system(tr!("tui-rlva-blocked"));
+            }
+            if plan.body.len() > aurora_net::message_split::MAX_MESSAGE_BYTES {
+                return self.system(tr!("tui-channel-too-long"));
+            }
+            self.last_channel = plan.channel;
+            return self.chat(plan.channel, plan.chat_type, vec![plan.body], now);
+        }
+        match self.rlva.route_local(&plan.body, plan.emote) {
+            None => self.system(tr!("tui-rlva-blocked")),
+            // @redirchat / @rediremote: the line goes to the script channels only.
+            Some((channels, body)) if channels != [0] => {
+                for ch in channels {
+                    self.chat(ch, ChatType::Normal, composer::parts(&body), now);
+                }
+            }
+            Some((_, body)) => {
+                let parts = if plan.emote {
+                    composer::parts_with("/me ", &body)
+                } else {
+                    composer::parts(&body)
+                };
+                self.chat(0, plan.chat_type, parts, now);
+            }
+        }
+    }
+
+    fn send_im(&mut self, to: Uuid, text: &str, now: Instant) {
+        if !self.rlva.can_im(to) {
+            return self.system(tr!("tui-rlva-blocked"));
+        }
+        let cmds = composer::parts(text)
+            .into_iter()
+            .map(|message| NetCommand::SendIm { to, message })
+            .collect();
+        self.send_paced(cmds, now);
+        let i = self.im_buffer(to);
+        let (body, kind) = Self::emote_split(text);
+        let me = self.world.name_of(self.agent());
+        self.push_line(
+            i,
+            Self::line(me, body, if kind == LineKind::Say { LineKind::Own } else { kind }, false),
+        );
+    }
+
+    fn send_session(&mut self, session: Uuid, text: &str, now: Instant) {
+        if !self.joined.contains(&session) {
+            self.join(session);
+            if let Some(q) = self.group_queue.get_mut(&session) {
+                q.push(text.to_owned());
+            }
+            return;
+        }
+        let cmds = composer::parts(text)
+            .into_iter()
+            .map(|message| NetCommand::SendImDialog {
+                to: session,
+                dialog: im::SESSION_SEND,
+                id: session,
+                message,
+                bucket: Vec::new(),
+            })
+            .collect();
+        self.send_paced(cmds, now);
+        if let Some(i) = self.world.find(BufferKind::Session(session)) {
+            let (body, kind) = Self::emote_split(text);
+            let me = self.world.name_of(self.agent());
+            self.push_line(
+                i,
+                Self::line(me, body, if kind == LineKind::Say { LineKind::Own } else { kind }, false),
+            );
+        }
+    }
+
+    /// `/alias rest` from macros.toml, one level deep.
+    fn expand_macro(&self, text: &str) -> String {
+        let Some(rest) = text.strip_prefix('/') else {
+            return text.to_owned();
+        };
+        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        match self.config.macros.get(word) {
+            Some(expansion) if tail.is_empty() => expansion.clone(),
+            Some(expansion) => format!("{expansion} {tail}"),
+            None => text.to_owned(),
+        }
+    }
+
+    pub fn submit(&mut self, now: Instant) {
+        let text = std::mem::take(&mut self.input);
+        self.cursor = 0;
+        self.history_pos = None;
+        self.stop_typing();
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+        self.scroll = 0;
+        let text = self.expand_macro(&text);
+        if let Some(rest) = text.strip_prefix('/') {
+            let (word, args) = rest.split_once(' ').unwrap_or((rest, ""));
+            if self.command(word, args.trim(), now) {
+                return;
+            }
+        }
+        match self.world.buffers[self.current].kind {
+            BufferKind::Local | BufferKind::System => self.send_local(&text, now),
+            BufferKind::Im(to) => {
+                let text = text.strip_prefix(':').map_or(text.clone(), |r| format!("/me {}", r.trim_start()));
+                self.send_im(to, &text, now);
+            }
+            BufferKind::Session(s) => {
+                let text = text.strip_prefix(':').map_or(text.clone(), |r| format!("/me {}", r.trim_start()));
+                self.send_session(s, &text, now);
+            }
+        }
+    }
+
+    /// The named slash commands; false lets the text go out as chat.
+    fn command(&mut self, word: &str, args: &str, now: Instant) -> bool {
+        match word {
+            "tp" | "teleport" => {
+                if !self.rlva.can_teleport() {
+                    self.system(tr!("tui-rlva-blocked"));
+                } else if let Some(s) = crate::slurl::parse(args) {
+                    let request = Uuid::new_v4();
+                    self.teleports.insert(request, Vec3::new(s.x, s.y, s.z));
+                    self.system(tr!("tui-teleport-to", region = s.region.clone()));
+                    self.out.push(NetCommand::TeleportToRegion {
+                        request,
+                        name: s.region,
+                        position: Vec3::new(s.x, s.y, s.z),
+                        look_at: Vec3::X,
+                    });
+                } else {
+                    self.system(tr!("tui-usage-tp"));
+                }
+            }
+            "home" => {
+                if self.rlva.can_teleport() {
+                    self.out.push(NetCommand::TeleportHome);
+                } else {
+                    self.system(tr!("tui-rlva-blocked"));
+                }
+            }
+            "sit" => {
+                let targets = self.world.sit_targets(self.config.far);
+                let pick = if args.is_empty() {
+                    targets.first().map(|t| t.0)
+                } else {
+                    let q = args.to_lowercase();
+                    targets.iter().find(|t| t.1.to_lowercase().contains(&q)).map(|t| t.0)
+                };
+                match pick {
+                    Some(target) => self.sit(target),
+                    None => self.system(tr!("tui-no-sit-target")),
+                }
+            }
+            "stand" => self.stand(),
+            "groundsit" => {
+                if self.rlva.can_sit() {
+                    self.out.push(NetCommand::OneShotControl(control::SIT_ON_GROUND));
+                } else {
+                    self.system(tr!("tui-rlva-blocked"));
+                }
+            }
+            "im" => {
+                let q = args.to_lowercase();
+                let found = self
+                    .world
+                    .radar()
+                    .into_iter()
+                    .find(|n| !q.is_empty() && (n.name.to_lowercase().contains(&q) || n.username.to_lowercase().contains(&q)))
+                    .map(|n| n.id)
+                    .or_else(|| Uuid::parse_str(args).ok());
+                match found {
+                    Some(id) => {
+                        let i = self.im_buffer(id);
+                        self.switch(i);
+                    }
+                    None => self.system(tr!("tui-usage-im")),
+                }
+            }
+            "group" => {
+                let q = args.to_lowercase();
+                let found = self
+                    .groups
+                    .iter()
+                    .find(|(_, n)| !q.is_empty() && n.to_lowercase().contains(&q))
+                    .map(|(id, _)| *id);
+                match found {
+                    Some(id) => self.open_group(id),
+                    None => self.system(tr!("tui-usage-group")),
+                }
+            }
+            "outfit" => {
+                let q = args.to_lowercase();
+                let found = outfit::saved_outfits(&self.inv)
+                    .into_iter()
+                    .find(|(_, n)| !q.is_empty() && n.to_lowercase().contains(&q));
+                match found {
+                    Some((id, _)) => self.run_action(Action::Outfit(id), now),
+                    None => {
+                        self.overlay = Overlay::Palette {
+                            query: args.to_owned(),
+                            selected: 0,
+                            filter: Filter::Outfits,
+                        }
+                    }
+                }
+            }
+            "afk" => self.set_afk(!self.afk, false),
+            "quit" | "logout" => self.begin_quit(now),
+            "help" => self.overlay = Overlay::Help,
+            "close" => self.close_buffer(),
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn sit(&mut self, target: Uuid) {
+        if !self.rlva.can_sit() {
+            return self.system(tr!("tui-rlva-blocked"));
+        }
+        self.walk_to = None;
+        self.out.push(NetCommand::RequestSit {
+            handle: self.world.region,
+            target,
+            offset: Vec3::ZERO,
+        });
+    }
+
+    fn stand(&mut self) {
+        if self.rlva.can_unsit() {
+            self.out.push(NetCommand::OneShotControl(control::STAND_UP));
+        } else {
+            self.system(tr!("tui-rlva-blocked"));
+        }
+    }
+
+    fn set_afk(&mut self, afk: bool, auto: bool) {
+        if afk == self.afk {
+            return;
+        }
+        self.afk = afk;
+        self.afk_auto = afk && auto;
+        if afk {
+            self.afk_replied.clear();
+        }
+        self.out.push(NetCommand::AgentAnimationChanges {
+            changes: vec![(AWAY_ANIM, afk)],
+        });
+        self.system(if afk { tr!("tui-afk-on") } else { tr!("tui-afk-off") });
+    }
+
+    fn begin_quit(&mut self, now: Instant) {
+        if self.offline {
+            self.quit = true;
+            return;
+        }
+        if self.quitting.is_none() {
+            self.quitting = Some(now);
+            self.stop_typing();
+            self.out.push(NetCommand::Logout);
+            self.system(tr!("tui-logging-out"));
+        }
+    }
+
+    // ---- typing ----------------------------------------------------------
+
+    /// LLFloaterIMNearbyChat::onChatBoxKeystroke: commands do not animate.
+    fn note_typing(&mut self, now: Instant) {
+        let text = self.input.trim_start();
+        let silent = text.is_empty() || (text.starts_with('/') && !text.starts_with("/me")) || self.afk;
+        match self.world.buffers[self.current].kind {
+            BufferKind::Local => {
+                if silent {
+                    self.stop_typing();
+                } else {
+                    if self.typing.is_none() {
+                        self.out.push(NetCommand::Chat {
+                            message: String::new(),
+                            channel: 0,
+                            chat_type: ChatType::StartTyping,
+                        });
+                    }
+                    self.typing = Some(now);
+                }
+            }
+            BufferKind::Im(to) => {
+                if silent {
+                    self.stop_typing();
+                } else {
+                    if self.im_typing.is_none() {
+                        let session = p2p_session(self.agent(), to);
+                        self.out.push(NetCommand::SendImDialog {
+                            to,
+                            dialog: im::TYPING_START,
+                            id: session,
+                            message: "typing".into(),
+                            bucket: Vec::new(),
+                        });
+                    }
+                    self.im_typing = Some((to, now));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_typing(&mut self) {
+        if self.typing.take().is_some() {
+            self.out.push(NetCommand::Chat {
+                message: String::new(),
+                channel: 0,
+                chat_type: ChatType::StopTyping,
+            });
+        }
+        if let Some((to, _)) = self.im_typing.take() {
+            let session = p2p_session(self.agent(), to);
+            self.out.push(NetCommand::SendImDialog {
+                to,
+                dialog: im::TYPING_STOP,
+                id: session,
+                message: "typing".into(),
+                bucket: Vec::new(),
+            });
+        }
+    }
+
+    // ---- clock -----------------------------------------------------------
+
+    pub fn tick(&mut self, now: Instant) {
+        while self.paced.front().is_some_and(|(t, _)| *t <= now) {
+            if let Some((_, cmd)) = self.paced.pop_front() {
+                self.out.push(cmd);
+            }
+        }
+        if self.typing.is_some_and(|t| now - t >= TYPING_IDLE) || self.im_typing.is_some_and(|(_, t)| now - t >= TYPING_IDLE) {
+            self.stop_typing();
+        }
+        if self.move_until.is_some_and(|t| now >= t) {
+            self.move_until = None;
+            self.move_flags = 0;
+            self.dirty = true;
+        }
+        self.steer(now);
+        let changes = self.ao.update(now, None);
+        self.animate(changes);
+        let worn = self.world.worn_items();
+        let cmds = self.outfit.update(&mut self.inv, &worn, self.handshake, now);
+        self.out.extend(cmds);
+        let names = self.world.take_name_requests();
+        if !names.is_empty() {
+            self.out.push(NetCommand::RequestNames(names.clone()));
+            self.out.push(NetCommand::RequestDisplayNames(names));
+        }
+        if self.config.afk_minutes > 0
+            && !self.afk
+            && now.saturating_duration_since(self.last_input) >= Duration::from_secs(self.config.afk_minutes * 60)
+        {
+            self.set_afk(true, true);
+        }
+        if self.quitting.is_some_and(|t| now - t >= QUIT_WAIT) {
+            self.quit = true;
+        }
+        if self.quit_armed.is_some_and(|t| now - t >= PROMPT_QUIET) {
+            self.quit_armed = None;
+        }
+    }
+
+    /// The next instant `tick` has work at, besides the 1 Hz status tick.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.paced.front().map(|(t, _)| *t),
+            self.move_until,
+            self.walk_to.map(|_| Instant::now() + WALK_STEER),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Autopilot to an avatar (LLAgent::startAutoPilotGlobal, simplified to
+    /// steering toward the avatar until within arrival range).
+    fn steer(&mut self, now: Instant) {
+        let Some((target, since)) = self.walk_to else { return };
+        let here = self.world.agent_global();
+        let arrived = match self.world.avatar_global(target) {
+            Some(there) => {
+                let d = there - here;
+                let flat = (d.x * d.x + d.y * d.y).sqrt();
+                if flat > WALK_ARRIVED {
+                    self.yaw = d.y.atan2(d.x) as f32;
+                }
+                flat <= WALK_ARRIVED
+            }
+            None => true,
+        };
+        if arrived || now - since >= WALK_TIMEOUT {
+            self.walk_to = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn controls(&self) -> AgentControls {
+        let mut c = AgentControls::default();
+        let rot = Quat::from_rotation_z(self.yaw);
+        c.body_rotation = rot;
+        c.head_rotation = rot;
+        let at = rot * Vec3::X;
+        c.camera_at = at;
+        c.camera_left = rot * Vec3::Y;
+        c.camera_up = Vec3::Z;
+        // A third-person camera behind the avatar: the interest list is
+        // centred on the camera, and `far` keeps it small.
+        c.camera_center = self.world.self_position() - at * 3.0 + Vec3::Z;
+        c.far = self.config.far;
+        let mut flags = self.move_flags;
+        if self.walk_to.is_some() {
+            flags |= control::AT_POS;
+        }
+        if self.flying {
+            flags |= control::FLY;
+        }
+        if self.afk {
+            flags |= control::AWAY;
+        }
+        c.control_flags = flags;
+        if self.typing.is_some() {
+            c.state |= AGENT_STATE_TYPING;
+        }
+        c
+    }
+
+    // ---- keys ------------------------------------------------------------
+
+    pub fn on_paste(&mut self, text: &str, now: Instant) {
+        match &mut self.overlay {
+            Overlay::Dialog { text: t, .. } => t.push_str(text),
+            Overlay::Palette { query, .. } => query.push_str(text.lines().next().unwrap_or("")),
+            _ if self.mode == Mode::Insert => {
+                let text = text.replace("\r\n", "\n");
+                self.input.insert_str(self.cursor, &text);
+                self.cursor += text.len();
+                self.note_typing(now);
+            }
+            _ => {}
+        }
+        self.last_input = now;
+        self.dirty = true;
+    }
+
+    /// Returns true when the screen needs a redraw.
+    pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        self.last_input = now;
+        if self.afk_auto {
+            self.set_afk(false, false);
+        }
+        self.dirty = true;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            if self.quit_armed.is_some() || self.offline {
+                self.begin_quit(now);
+            } else {
+                self.quit_armed = Some(now);
+                self.system(tr!("tui-quit-confirm"));
+            }
+            return true;
+        }
+        match self.overlay {
+            Overlay::Dialog { .. } => return self.dialog_key(key, now),
+            Overlay::Palette { .. } => return self.palette_key(key, now),
+            Overlay::Notecard { .. } => {
+                if let Overlay::Notecard { scroll, .. } = &mut self.overlay {
+                    match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                        KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                        KeyCode::PageDown | KeyCode::Char(' ') => *scroll += PAGE,
+                        KeyCode::PageUp => *scroll = scroll.saturating_sub(PAGE),
+                        KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            Overlay::Help => {
+                self.overlay = Overlay::None;
+                return true;
+            }
+            Overlay::None => {}
+        }
+        if ctrl && key.code == KeyCode::Char(' ') {
+            self.overlay = Overlay::Palette {
+                query: String::new(),
+                selected: 0,
+                filter: Filter::All,
+            };
+            return true;
+        }
+        if self.searching {
+            return self.search_key(key);
+        }
+        match self.mode {
+            Mode::Insert => self.insert_key(key, now),
+            Mode::Normal => (self.focus == Focus::Sidebar && self.sidebar && self.sidebar_key(key, now)) || self.normal_key(key, now),
+        }
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> bool {
+        let q = self.search.get_or_insert_with(String::new);
+        match key.code {
+            KeyCode::Esc => {
+                self.search = None;
+                self.searching = false;
+            }
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Backspace => {
+                q.pop();
+            }
+            KeyCode::Char(c) => q.push(c),
+            _ => {}
+        }
+        self.scroll = 0;
+        true
+    }
+
+    fn insert_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.stop_typing();
+                return true;
+            }
+            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => self.insert_text("\n"),
+            KeyCode::Enter => {
+                self.submit(now);
+                return true;
+            }
+            KeyCode::PageUp => self.scroll += PAGE,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
+            KeyCode::Up => self.history_step(true),
+            KeyCode::Down => self.history_step(false),
+            KeyCode::Left => self.cursor = prev_boundary(&self.input, self.cursor),
+            KeyCode::Right => self.cursor = next_boundary(&self.input, self.cursor),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.input.len(),
+            KeyCode::Char('u') if ctrl => {
+                self.input.drain(..self.cursor);
+                self.cursor = 0;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let before = &self.input[..self.cursor];
+                let start = before.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                self.input.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Backspace => {
+                let p = prev_boundary(&self.input, self.cursor);
+                self.input.drain(p..self.cursor);
+                self.cursor = p;
+            }
+            KeyCode::Delete => {
+                let n = next_boundary(&self.input, self.cursor);
+                self.input.drain(self.cursor..n);
+            }
+            KeyCode::Tab => self.complete_name(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                let mut b = [0; 4];
+                self.insert_text(c.encode_utf8(&mut b));
+            }
+            _ => return false,
+        }
+        self.note_typing(now);
+        true
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn history_step(&mut self, back: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match (self.history_pos, back) {
+            (None, true) => {
+                self.draft = self.input.clone();
+                Some(self.history.len() - 1)
+            }
+            (None, false) => return,
+            (Some(p), true) => Some(p.saturating_sub(1)),
+            (Some(p), false) if p + 1 < self.history.len() => Some(p + 1),
+            (Some(_), false) => None,
+        };
+        self.history_pos = pos;
+        self.input = pos.map_or_else(|| std::mem::take(&mut self.draft), |p| self.history[p].clone());
+        self.cursor = self.input.len();
+    }
+
+    /// Tab completes the word before the cursor with a nearby name.
+    fn complete_name(&mut self) {
+        let before = &self.input[..self.cursor];
+        let start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let word = before[start..].to_lowercase();
+        if word.is_empty() {
+            return;
+        }
+        let found = self
+            .world
+            .radar()
+            .into_iter()
+            .find_map(|n| [n.name, n.username].into_iter().find(|s| s.to_lowercase().starts_with(&word)));
+        if let Some(name) = found {
+            self.input.replace_range(start..self.cursor, &name);
+            self.cursor = start + name.len();
+        }
+    }
+
+    fn toggle_tab(&mut self, tab: Tab) {
+        if self.sidebar && self.focus == Focus::Sidebar && self.tab == tab {
+            self.focus = Focus::Chat;
+        } else {
+            self.sidebar = true;
+            self.focus = Focus::Sidebar;
+            self.tab = tab;
+            self.selected = 0;
+        }
+    }
+
+    fn movement(&mut self, flags: u32, now: Instant) {
+        self.walk_to = None;
+        self.move_flags = flags;
+        self.move_until = Some(now + MOVE_HOLD);
+    }
+
+    fn normal_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        match key.code {
+            KeyCode::Char('i') | KeyCode::Enter => {
+                self.mode = Mode::Insert;
+                self.focus = Focus::Chat;
+            }
+            KeyCode::Esc => {
+                self.focus = Focus::Chat;
+                self.search = None;
+            }
+            KeyCode::Char(c @ '1'..='9') => self.switch(c as usize - '1' as usize),
+            KeyCode::Tab => self.cycle_unread(true),
+            KeyCode::BackTab => self.cycle_unread(false),
+            KeyCode::Char('[') => {
+                let n = self.world.buffers.len();
+                self.switch((self.current + n - 1) % n);
+            }
+            KeyCode::Char(']') => self.switch((self.current + 1) % self.world.buffers.len()),
+            KeyCode::Char('r') => self.toggle_tab(Tab::Radar),
+            KeyCode::Char('a') => self.toggle_tab(Tab::Ao),
+            KeyCode::Char('p') => self.toggle_tab(Tab::Inspect),
+            KeyCode::Char('s') => {
+                self.sidebar = !self.sidebar;
+                if !self.sidebar {
+                    self.focus = Focus::Chat;
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                let changes = self.ao.step(now, key.code == KeyCode::Char('n'));
+                self.animate(changes);
+            }
+            KeyCode::Char('A') => {
+                let changes = self.ao.toggle(now);
+                self.animate(changes);
+            }
+            KeyCode::Char('S') => {
+                let changes = self.ao.toggle_sits(now);
+                self.animate(changes);
+            }
+            KeyCode::Char('o') => {
+                self.overlay = Overlay::Palette {
+                    query: String::new(),
+                    selected: 0,
+                    filter: Filter::Outfits,
+                }
+            }
+            KeyCode::Char('d') => self.open_dialog(None),
+            KeyCode::Char('x') => self.stand(),
+            KeyCode::Char('z') => self.set_afk(!self.afk, false),
+            KeyCode::Char('/') => {
+                self.searching = true;
+                self.search = Some(String::new());
+            }
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('c') => self.close_buffer(),
+            KeyCode::Char('k') => self.scroll += 1,
+            KeyCode::Char('j') => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::PageUp => self.scroll += PAGE,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
+            KeyCode::Char('g') => self.scroll = usize::MAX / 2,
+            KeyCode::Char('G') => self.scroll = 0,
+            KeyCode::Up => self.movement(control::AT_POS, now),
+            KeyCode::Down => self.movement(control::AT_NEG, now),
+            KeyCode::Left | KeyCode::Right => {
+                let step = 15f32.to_radians();
+                self.yaw += if key.code == KeyCode::Left { step } else { -step };
+            }
+            KeyCode::Char('+') => self.movement(control::UP_POS, now),
+            KeyCode::Char('-') => self.movement(control::UP_NEG, now),
+            KeyCode::Char('f') => self.flying = !self.flying,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The rows of the AO tab: the sets, then the sit targets.
+    pub fn ao_rows(&self) -> (usize, Vec<(Uuid, String, f32)>) {
+        (self.ao.sets.len(), self.world.sit_targets(self.config.far))
+    }
+
+    fn sidebar_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let radar = match self.tab {
+            Tab::Radar => self.world.radar(),
+            _ => Vec::new(),
+        };
+        let selected_avatar = match self.tab {
+            Tab::Radar => radar.get(self.selected).map(|n| n.id),
+            Tab::Inspect => self.inspect,
+            Tab::Ao => None,
+        };
+        let rows = match self.tab {
+            Tab::Radar => radar.len(),
+            Tab::Inspect => 0,
+            Tab::Ao => {
+                let (sets, targets) = self.ao_rows();
+                sets + targets.len()
+            }
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(rows.saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Char('h') | KeyCode::Char('l') => {
+                let order = [Tab::Radar, Tab::Inspect, Tab::Ao];
+                let i = order.iter().position(|t| *t == self.tab).unwrap_or(0);
+                self.tab = order[if key.code == KeyCode::Char('l') { (i + 1) % 3 } else { (i + 2) % 3 }];
+                self.selected = 0;
+            }
+            KeyCode::Esc => self.focus = Focus::Chat,
+            KeyCode::Enter => match self.tab {
+                Tab::Radar => {
+                    if let Some(id) = selected_avatar {
+                        self.inspect = Some(id);
+                        self.tab = Tab::Inspect;
+                    }
+                }
+                Tab::Ao => {
+                    let (sets, targets) = self.ao_rows();
+                    if self.selected < sets {
+                        let changes = self.ao.select(now, self.selected);
+                        self.animate(changes);
+                    } else if let Some(t) = targets.get(self.selected - sets) {
+                        self.sit(t.0);
+                    }
+                }
+                Tab::Inspect => {}
+            },
+            KeyCode::Char('m') if selected_avatar.is_some() => {
+                if let Some(id) = selected_avatar {
+                    let i = self.im_buffer(id);
+                    self.switch(i);
+                    self.focus = Focus::Chat;
+                    self.mode = Mode::Insert;
+                }
+            }
+            KeyCode::Char('t') if selected_avatar.is_some() => {
+                if let Some(id) = selected_avatar {
+                    self.out.push(NetCommand::OfferTeleport {
+                        to: vec![id],
+                        message: tr!("tui-lure-message").to_owned(),
+                    });
+                    self.system(tr!("tui-lure-sent", name = self.world.name_of(id)));
+                }
+            }
+            KeyCode::Char('w') if selected_avatar.is_some() => {
+                if let Some(id) = selected_avatar {
+                    self.walk_to = Some((id, now));
+                    self.system(tr!("tui-walking-to", name = self.world.name_of(id)));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- prompts and palette --------------------------------------------
+
+    fn open_dialog(&mut self, after: Option<u64>) {
+        let next = match after {
+            Some(id) => {
+                let i = self.dialogs.items.iter().position(|p| p.id == id).map_or(0, |i| i + 1);
+                self.dialogs.items.get(i).or_else(|| self.dialogs.items.front())
+            }
+            None => self.dialogs.items.front(),
+        };
+        self.overlay = match next {
+            Some(p) => Overlay::Dialog {
+                id: p.id,
+                text: String::new(),
+            },
+            None => Overlay::None,
+        };
+    }
+
+    fn answer(&mut self, id: u64, answer: Answer) {
+        let Some(prompt) = self.dialogs.take(id) else { return };
+        if matches!(prompt.kind, Kind::Lure { .. }) && answer == Answer::Yes && !self.rlva.can_accept_lure() {
+            self.system(tr!("tui-rlva-blocked"));
+        } else {
+            let folder = match prompt.kind {
+                Kind::Offer { asset_type, .. } => self.inv.find_typed(asset_type as i32).unwrap_or(self.inv.root),
+                _ => Uuid::nil(),
+            };
+            self.out.extend(dialogs::answer(&prompt, &answer, folder));
+        }
+        self.open_dialog(None);
+        if self.input.is_empty() {
+            return;
+        }
+        // Back to the sentence being typed rather than the next prompt.
+        self.overlay = Overlay::None;
+    }
+
+    fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let Overlay::Dialog { id, text } = &mut self.overlay else {
+            return false;
+        };
+        let id = *id;
+        let Some(prompt) = self.dialogs.items.iter().find(|p| p.id == id) else {
+            self.overlay = Overlay::None;
+            return true;
+        };
+        if key.code == KeyCode::Esc {
+            self.overlay = Overlay::None;
+            return true;
+        }
+        match &prompt.kind {
+            Kind::TextBox { .. } => match key.code {
+                KeyCode::Enter => {
+                    let t = std::mem::take(text);
+                    let a = if t.is_empty() { Answer::Ignore } else { Answer::Text(t) };
+                    self.answer(id, a);
+                }
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Tab => self.open_dialog(Some(id)),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => text.push(c),
+                _ => {}
+            },
+            Kind::Menu { buttons, .. } => {
+                let count = buttons.len();
+                match key.code {
+                    KeyCode::Char('x') => self.answer(id, Answer::Ignore),
+                    KeyCode::Char('d') | KeyCode::Tab => self.open_dialog(Some(id)),
+                    KeyCode::Char(c) => {
+                        if let Some(i) = dialogs::index_of_key(c).filter(|i| *i < count) {
+                            self.answer(id, Answer::Button(i));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => match key.code {
+                KeyCode::Char('y') => self.answer(id, Answer::Yes),
+                KeyCode::Char('n') => self.answer(id, Answer::No),
+                KeyCode::Char('x') => self.answer(id, Answer::Ignore),
+                KeyCode::Char('d') | KeyCode::Tab => self.open_dialog(Some(id)),
+                _ => {}
+            },
+        }
+        let _ = now;
+        true
+    }
+
+    fn palette_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let Overlay::Palette { query, selected, filter } = &mut self.overlay else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected += 1,
+            KeyCode::Backspace => {
+                query.pop();
+                *selected = 0;
+            }
+            KeyCode::Enter => {
+                let (q, s, f) = (query.clone(), *selected, *filter);
+                let matches = self.palette_matches(&q, f);
+                self.overlay = Overlay::None;
+                if let Some(e) = matches.get(s.min(matches.len().saturating_sub(1))) {
+                    self.run_action(e.action.clone(), now);
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.push(c);
+                *selected = 0;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// `[1420B -> 2 parts]`: what Enter would send from Local.
+    pub fn badge(&self) -> Option<(usize, usize)> {
+        let text = self.input.as_str();
+        if text.is_empty() {
+            return None;
+        }
+        let parts = match self.world.buffers[self.current].kind {
+            BufferKind::Local | BufferKind::System => match plan_local(text, self.last_channel) {
+                Ok(p) if p.emote => composer::parts_with("/me ", &p.body).len(),
+                Ok(p) if p.channel == 0 => composer::parts(&p.body).len(),
+                _ => 1,
+            },
+            _ => composer::parts(text).len(),
+        };
+        Some((text.len(), parts))
+    }
+}
+
+fn prev_boundary(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map_or(0, |(p, _)| p)
+}
+
+fn next_boundary(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_plan_local_prefixes() {
+        let p = plan_local("/w psst", 0).unwrap();
+        assert_eq!((p.channel, p.chat_type, p.body.as_str()), (0, ChatType::Whisper, "psst"));
+        let p = plan_local("/3 attack", 0).unwrap();
+        assert_eq!((p.channel, p.body.as_str()), (3, "attack"));
+        let p = plan_local("/-999 x", 0).unwrap();
+        assert_eq!(p.channel, -999);
+        let p = plan_local("// again", 3).unwrap();
+        assert_eq!((p.channel, p.body.as_str()), (3, "again"));
+        assert!(plan_local("// again", 0).is_err());
+        let p = plan_local(":waves", 0).unwrap();
+        assert!(p.emote);
+        assert_eq!(p.body, "waves");
+        let p = plan_local("::)", 0).unwrap();
+        assert!(!p.emote);
+        assert_eq!(p.body, ":)");
+        let p = plan_local("/me smiles", 0).unwrap();
+        assert!(p.emote);
+        assert_eq!(p.body, "smiles");
+        let p = plan_local("/s /me roars", 0).unwrap();
+        assert_eq!((p.chat_type, p.emote), (ChatType::Shout, true));
+        let p = plan_local("/notacommand hi", 0).unwrap();
+        assert_eq!((p.channel, p.body.as_str()), (0, "/notacommand hi"));
+    }
+
+    #[test]
+    fn tui_fuzzy_and_session_ids() {
+        assert!(fuzzy("rp", "Roleplay outfit").is_some());
+        assert!(fuzzy("zz", "Roleplay").is_none());
+        assert!(fuzzy("ro", "Roleplay").unwrap() < fuzzy("ro", "Casual roleplay").unwrap());
+        let (a, b) = (Uuid::from_u128(5), Uuid::from_u128(3));
+        assert_eq!(p2p_session(a, b), p2p_session(b, a));
+        assert_eq!(
+            permission_names(0x10 | 0x4),
+            "PERMISSION_TAKE_CONTROLS, PERMISSION_TRIGGER_ANIMATION"
+        );
+    }
+
+    #[test]
+    fn tui_boundaries() {
+        let s = "aé😀";
+        assert_eq!(next_boundary(s, 1), 3);
+        assert_eq!(prev_boundary(s, 7), 3);
+        assert_eq!(prev_boundary(s, 0), 0);
+    }
+}

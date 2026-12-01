@@ -101,7 +101,7 @@ fn base_params(agent_id: Uuid, secure_session_id: Uuid, amount: i32) -> Map {
     p.insert("secureSessionId".into(), secure_session_id.to_string().into());
     p.insert("language".into(), aurora_i18n::grid_language().into());
     p.insert("currencyBuy".into(), amount.into());
-    p.insert("viewerChannel".into(), crate::login::CHANNEL.into());
+    p.insert("viewerChannel".into(), crate::login::channel().into());
     p.insert("viewerMajorVersion".into(), number().into());
     p.insert("viewerMinorVersion".into(), number().into());
     p.insert("viewerPatchVersion".into(), number().into());
