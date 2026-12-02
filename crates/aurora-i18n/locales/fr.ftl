@@ -3,10 +3,14 @@ tui-insert = INSERTION
 tui-normal = NORMAL
 tui-on = activé
 tui-off = désactivé
-tui-composer = { $bytes } o -> { $parts ->
-    [one] { $parts } partie
-   *[other] { $parts } parties
-    }
+tui-buffers = Discussions
+tui-action-open = Ouvrir
+tui-action-im = IM
+tui-action-offer = Proposer TP
+tui-action-request = Demander TP
+tui-action-send = Envoyer
+tui-yes = Oui
+tui-no = Non
 tui-arguments = { $error }. Utilisez --help.
 tui-terminal-required = Un terminal interactif est nécessaire. Utilisez --help pour les options non interactives.
 tui-offline-preview = Aperçu hors ligne : aucune grille n’est connectée et rien de ce que vous tapez n’est envoyé.
@@ -44,6 +48,10 @@ tui-keys =
       n/N pose debout suivante/précédente    A AO oui/non    S AO assis oui/non
       o tenues    d dialogues    x se lever    z absent    ? aide
     Ctrl+C deux fois : se déconnecter et quitter
+    SOURIS
+      Cliquer sur une discussion ou un onglet pour changer, une ligne pour choisir
+      Double-clic pour ouvrir ; molette pour défiler ; Envoyer pour envoyer
+      Cliquer sur le nom au-dessus de la saisie pour choisir une discussion
 tui-help-title = Touches
 tui-close-hint = Échap ferme
 tui-quit-confirm = Appuyez de nouveau sur Ctrl+C pour vous déconnecter et quitter.

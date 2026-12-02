@@ -10,7 +10,7 @@ use aurora_tui::{
 };
 use crossbeam_channel::{after, never, select, unbounded};
 use crossterm::{
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind},
     execute,
 };
 use std::io::{self, IsTerminal, Write};
@@ -106,8 +106,9 @@ fn run() -> io::Result<()> {
     }
 
     let mut terminal = ratatui::try_init()?;
-    let result = execute!(io::stdout(), EnableBracketedPaste).and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref()));
-    let paste_result = execute!(io::stdout(), DisableBracketedPaste);
+    let result =
+        execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture).and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref()));
+    let paste_result = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     let restore_result = ratatui::try_restore();
     let errors: Vec<_> = [result, paste_result, restore_result]
         .into_iter()
@@ -145,12 +146,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
     let events = net.map_or_else(never, |n| n.events.clone());
     let mut last_draw = Instant::now() - MIN_FRAME;
     let mut next_tick = Instant::now() + TICK;
+    let mut mouse = ui::MouseMap::default();
     app.dirty = true;
     flush(app, net);
     while !app.quit {
         let now = Instant::now();
         if app.dirty && now >= last_draw + MIN_FRAME {
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            terminal.draw(|frame| ui::draw_with_mouse(frame, app, &mut mouse))?;
             app.dirty = false;
             last_draw = now;
         }
@@ -183,7 +185,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
                     }
                 }
                 Ok(Event::Paste(text)) => app.on_paste(&text, Instant::now()),
-                Ok(Event::Resize(..)) => app.dirty = true,
+                Ok(Event::Mouse(event)) => mouse.on_mouse(app, event, Instant::now()),
+                Ok(Event::Resize(..)) => {
+                    mouse = ui::MouseMap::default();
+                    app.dirty = true;
+                }
                 Ok(_) => {}
                 Err(_) => app.quit = true,
             },

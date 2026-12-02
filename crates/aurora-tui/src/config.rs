@@ -86,6 +86,33 @@ pub struct Bell {
     pub mention: bool,
 }
 
+/// How lists of people (Radar, Friends, Go, left chat rail) write a name.
+/// Chat and the status bar always use the complete name (`Display (username)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListNameFormat {
+    /// Legacy account name with "Resident" trimmed ("Fae Charm", "llSay").
+    #[default]
+    Legacy,
+    /// Account login id ("fae.charm", "llsay").
+    Username,
+    /// Display name alone ("Carter Cole").
+    Display,
+    /// Display name and username ("Carter Cole (cody.woodhen)").
+    Complete,
+}
+
+impl ListNameFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Some(Self::Legacy),
+            "username" | "user" => Some(Self::Username),
+            "display" => Some(Self::Display),
+            "complete" | "full" | "both" => Some(Self::Complete),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub account: Option<String>,
@@ -98,6 +125,7 @@ pub struct Config {
     pub afk_minutes: u64,
     pub split_delay_ms: u64,
     pub show_sidebar: bool,
+    pub list_names: ListNameFormat,
     pub macros: BTreeMap<String, String>,
 }
 
@@ -120,6 +148,7 @@ impl Default for Config {
             afk_minutes: 0,
             split_delay_ms: 375,
             show_sidebar: true,
+            list_names: ListNameFormat::Legacy,
             macros: BTreeMap::new(),
         }
     }
@@ -165,6 +194,11 @@ impl Config {
         c.afk_minutes = n("afk.minutes").map_or(0, |v| v.max(0.0) as u64);
         c.split_delay_ms = n("split_delay_ms").map_or(c.split_delay_ms, |v| v.clamp(100.0, 5000.0) as u64);
         c.show_sidebar = b("sidebar", c.show_sidebar);
+        if let Some(raw) = s("list_names")
+            && let Some(fmt) = ListNameFormat::parse(&raw)
+        {
+            c.list_names = fmt;
+        }
         for (k, v) in macros {
             if let Value::Str(cmd) = v {
                 let name = k.strip_prefix("macros.").unwrap_or(k);

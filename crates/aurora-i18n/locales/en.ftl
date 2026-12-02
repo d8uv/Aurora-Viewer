@@ -3,10 +3,14 @@ tui-insert = INSERT
 tui-normal = NORMAL
 tui-on = on
 tui-off = off
-tui-composer = { $bytes }B -> { $parts ->
-    [one] { $parts } part
-   *[other] { $parts } parts
-    }
+tui-buffers = Chats
+tui-action-open = Open
+tui-action-im = IM
+tui-action-offer = Offer TP
+tui-action-request = Request TP
+tui-action-send = Send
+tui-yes = Yes
+tui-no = No
 tui-arguments = { $error }. Use --help.
 tui-terminal-required = An interactive terminal is required. Use --help for non-interactive options.
 tui-offline-preview = Offline preview: nothing is connected to a grid and nothing you type is sent.
@@ -44,6 +48,10 @@ tui-keys =
       n/N next/previous stand    A AO on/off    S AO sits on/off
       o outfits    d dialogs    x stand up    z AFK    ? help
     Ctrl+C twice: log out and quit
+    MOUSE
+      Click chats or tabs to switch, rows to select; double-click to open
+      Wheel scrolls chat or sidebar; click the composer to edit, Send to send
+      Click the chat name above the composer to choose a chat in a small pane
 tui-help-title = Keys
 tui-close-hint = Esc closes
 tui-quit-confirm = Press Ctrl+C again to log out and quit.

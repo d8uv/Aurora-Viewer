@@ -3,6 +3,7 @@
 //   newview/fsradar.cpp, newview/fsradarentry.cpp
 //     Copyright (c) 2013 Ansariel Hiller @ Second Life
 //     originally LGPL 2.1 only
+//   llmessage/llavatarname.cpp, llmessage/llavatarnamecache.cpp,
 //   newview/llworld.cpp, newview/llvoavatar.cpp, newview/llhudtext.cpp
 //     Copyright (C) 2010, Linden Research, Inc.
 //     originally LGPL 2.1 only
@@ -14,13 +15,15 @@
 
 //! What the sidekick keeps of the world: the conversation buffers, the
 //! avatars around (FSRadar: full updates first, coarse locations for the
-//! rest of the region) and the few object fields a text client uses (who
-//! sits where, attachments, and their floating text for the titlers). No
+//! rest of the region), their three-level names (LLAvatarName /
+//! LLAvatarNameCache) and the few object fields a text client uses (who sits
+//! where, attachments, and their floating text for the titlers). No
 //! geometry, texture, sound or particle is kept.
 
+use crate::config::ListNameFormat;
 use aurora_i18n::tr;
 use aurora_net::objects::ObjectUpdate;
-use aurora_net::{RegionHandle, handle_to_origin};
+use aurora_net::{AvatarNameData, RegionHandle, handle_to_origin};
 use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
@@ -50,13 +53,245 @@ pub enum LineKind {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerFmt {
+    Plain,
+    Whisper,
+    Shout,
+    AutoResponse,
+}
+
+impl SpeakerFmt {
+    pub fn apply(self, complete: String) -> String {
+        match self {
+            Self::Plain => complete,
+            Self::Whisper => tr!("tui-whispers", name = complete),
+            Self::Shout => tr!("tui-shouts", name = complete),
+            Self::AutoResponse => tr!("tui-auto-response", name = complete),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Line {
     pub time: String,
     pub who: String,
+    pub speaker: Option<(Uuid, SpeakerFmt)>,
     pub text: String,
     pub kind: LineKind,
     pub mention: bool,
+}
+
+/// Three-tier Second Life identity for an avatar (LLAvatarName,
+/// indra/llmessage/llavatarname.cpp): account username, legacy name and
+/// chosen display name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AvatarName {
+    /// Account login id ("fae.charm", "cody.woodhen", "llsay").
+    pub username: String,
+    /// Chosen display name ("Carter Cole"), or the legacy/account name when default.
+    pub display_name: String,
+    /// Legacy first name ("Fae", "Cody", "llSay").
+    pub legacy_first: String,
+    /// Legacy last name ("Charm", "Woodhen", "Resident").
+    pub legacy_last: String,
+    /// No custom display name was set (is_display_name_default).
+    pub is_default: bool,
+    /// Seeded from login, ObjectUpdate or UUIDNameReply before GetDisplayNames answers.
+    pub temporary: bool,
+}
+
+impl AvatarName {
+    /// LLAvatarName::fromString on separate first/last fields.
+    pub fn from_legacy(first: &str, last: &str) -> Self {
+        let (first, last) = (first.trim(), last.trim());
+        let resident = last.is_empty() || last.eq_ignore_ascii_case("resident");
+        let (username, display_name) = if resident {
+            (first.to_lowercase(), first.to_owned())
+        } else {
+            (
+                format!("{}.{}", first.to_lowercase(), last.to_lowercase()),
+                format!("{first} {last}"),
+            )
+        };
+        Self {
+            username,
+            display_name,
+            legacy_first: first.to_owned(),
+            legacy_last: last.to_owned(),
+            is_default: true,
+            temporary: true,
+        }
+    }
+
+    /// LLAvatarName::fromString on a single "First Last" or "First" string.
+    pub fn from_string(full_name: &str) -> Self {
+        let full = full_name.trim();
+        match full.split_once(' ') {
+            Some((first, last)) => Self::from_legacy(first, last),
+            None => Self::from_legacy(full, ""),
+        }
+    }
+
+    /// LLAvatarName::fromLLSD via AvatarNameData, preserving legacy fields if
+    /// the People API reply omitted them.
+    pub fn from_data(d: &AvatarNameData, prev: Option<&Self>) -> Self {
+        let legacy_first = if !d.legacy_first.is_empty() {
+            d.legacy_first.trim().to_owned()
+        } else {
+            prev.map(|p| p.legacy_first.clone()).unwrap_or_default()
+        };
+        let legacy_last = if !d.legacy_first.is_empty() || !d.legacy_last.is_empty() {
+            d.legacy_last.trim().to_owned()
+        } else {
+            prev.map(|p| p.legacy_last.clone()).unwrap_or_default()
+        };
+        let username = if !d.username.is_empty() {
+            d.username.trim().to_owned()
+        } else {
+            prev.map(|p| p.username.clone()).unwrap_or_default()
+        };
+        let is_default = d.is_default || d.display_name.trim().is_empty();
+        let display_name = if d.display_name.trim().is_empty() {
+            username.clone()
+        } else {
+            d.display_name.trim().to_owned()
+        };
+        Self {
+            username,
+            display_name,
+            legacy_first,
+            legacy_last,
+            is_default,
+            temporary: false,
+        }
+    }
+
+    /// LLAvatarName::getUserNameForDisplay with "Resident" trimmed:
+    /// "Fae Charm", "Cody Woodhen", "llSay", "cedanyrose".
+    pub fn user_name(&self) -> String {
+        let (f, l) = (&self.legacy_first, &self.legacy_last);
+        if !f.is_empty() {
+            if l.is_empty() || l.eq_ignore_ascii_case("resident") {
+                f.clone()
+            } else {
+                format!("{f} {l}")
+            }
+        } else if !self.username.is_empty() {
+            self.username.clone()
+        } else {
+            self.display_name.clone()
+        }
+    }
+
+    /// LLAvatarName::getDisplayName: prefers legacy capitalization when the
+    /// display name is defaulted.
+    pub fn display_label(&self) -> String {
+        if self.is_default && !self.legacy_first.is_empty() {
+            self.user_name()
+        } else if !self.display_name.is_empty() {
+            self.display_name.clone()
+        } else {
+            self.user_name()
+        }
+    }
+
+    /// True when the display name adds distinct information beyond the
+    /// account's legacy name / username (omits redundant "Kit Ristow (kit.ristow)").
+    pub fn has_distinct_display(&self) -> bool {
+        !self.is_default
+            && !self.username.is_empty()
+            && !same_identity_name(&self.display_name, &self.username)
+            && !same_identity_name(&self.display_name, &self.user_name())
+    }
+
+    /// LLAvatarName::getCompleteName with redundant "(username)" omitted:
+    /// "Carter Cole (cody.woodhen)", "Kit Ristow", "Vladimir".
+    pub fn complete_name(&self) -> String {
+        let main = self.display_label();
+        if self.has_distinct_display() {
+            format!("{main} ({})", self.username)
+        } else {
+            main
+        }
+    }
+
+    /// Account line for Inspect: "Fae Charm (fae.charm)" or "cedanyrose".
+    pub fn account_line(&self) -> String {
+        let legacy = self.user_name();
+        if self.username.is_empty() || legacy == self.username {
+            legacy
+        } else {
+            format!("{legacy} ({})", self.username)
+        }
+    }
+
+    /// Formats the name for a list of people (Radar, Friends, Go, chat rail).
+    pub fn format_list(&self, fmt: ListNameFormat) -> String {
+        match fmt {
+            ListNameFormat::Legacy => self.user_name(),
+            ListNameFormat::Username => {
+                if self.username.is_empty() {
+                    self.user_name()
+                } else {
+                    self.username.clone()
+                }
+            }
+            ListNameFormat::Display => self.display_label(),
+            ListNameFormat::Complete => self.complete_name(),
+        }
+    }
+
+    /// Distinct search / completion strings for this resident.
+    pub fn search_terms(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in [self.user_name(), self.username.clone(), self.display_label()] {
+            if !s.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&s)) {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
+fn strip_resident(s: &str) -> &str {
+    let s = s.trim();
+    let idx = s.len().saturating_sub(9);
+    if s.len() > 9 && s.is_char_boundary(idx) && s[idx..].eq_ignore_ascii_case(" resident") {
+        s[..idx].trim_end()
+    } else {
+        s
+    }
+}
+
+/// True when `a` and `b` name the same Second Life account ("Kit Ristow" and
+/// "kit.ristow", or "llSay" and "llSay Resident").
+pub fn same_identity_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        strip_resident(s)
+            .chars()
+            .map(|c| if c == '.' { ' ' } else { c })
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
+/// Collapses "Kit Ristow (kit.ristow)" -> "Kit Ristow" on object-relayed RP
+/// lines while keeping distinct pairs like "Ney Korvin (fae.charm)" intact.
+pub fn dedup_object_sender(from_name: &str) -> String {
+    let trimmed = from_name.trim_end();
+    if let Some(without_close) = trimmed.strip_suffix(')')
+        && let Some((prefix, suffix)) = without_close.rsplit_once(" (")
+        && same_identity_name(prefix, suffix)
+    {
+        return prefix.to_owned();
+    }
+    from_name.to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,7 +374,7 @@ impl From<&ObjectUpdate> for Seen {
             .then(|| {
                 let first = u.name_value("FirstName")?;
                 let last = u.name_value("LastName").unwrap_or_default();
-                Some(if last.is_empty() || last == "Resident" {
+                Some(if last.is_empty() || last.eq_ignore_ascii_case("resident") {
                     first
                 } else {
                     format!("{first} {last}")
@@ -226,11 +461,16 @@ pub struct World {
     objects: HashMap<(RegionHandle, u32), Obj>,
     by_id: HashMap<Uuid, (RegionHandle, u32)>,
     coarse: HashMap<Uuid, (RegionHandle, Vec3)>,
-    typing: HashSet<Uuid>,
-    /// id → (display name, username).
-    pub names: HashMap<Uuid, (String, String)>,
-    asked: HashSet<Uuid>,
-    to_ask: Vec<Uuid>,
+    pub typing: HashSet<Uuid>,
+    pub list_format: ListNameFormat,
+    /// Whether the current region has granted the `GetDisplayNames` capability.
+    pub display_names_cap: bool,
+    /// id → three-tier avatar name.
+    pub names: HashMap<Uuid, AvatarName>,
+    legacy_asked: HashSet<Uuid>,
+    legacy_to_ask: Vec<Uuid>,
+    display_asked: HashSet<Uuid>,
+    display_to_ask: Vec<Uuid>,
     /// Object names and sit texts (ObjectPropertiesFamily), by object id.
     props: HashMap<Uuid, Props>,
     props_asked: HashSet<Uuid>,
@@ -284,6 +524,7 @@ impl World {
             Line {
                 time: clock(),
                 who: String::new(),
+                speaker: None,
                 text: text.into(),
                 kind: LineKind::System,
                 mention: false,
@@ -300,6 +541,9 @@ impl World {
     }
 
     pub fn main_region(&mut self, handle: RegionHandle) {
+        if self.region != handle {
+            self.display_names_cap = false;
+        }
         self.region = handle;
         self.region_name = self.regions.get(&handle).cloned().unwrap_or_default();
         // Only the agent's region is kept (neighbours are refused anyway).
@@ -383,8 +627,12 @@ impl World {
             if !keep {
                 continue;
             }
-            if avatar && !self.names.contains_key(&u.full_id) && self.asked.insert(u.full_id) {
-                self.to_ask.push(u.full_id);
+            if avatar {
+                if let Some(ref full) = name {
+                    self.note_sender_name(u.full_id, full);
+                } else {
+                    self.ask_name(u.full_id);
+                }
             }
             if let Some(old) = self.objects.get(&(handle, u.local_id))
                 && old.full_id != u.full_id
@@ -438,9 +686,7 @@ impl World {
         self.coarse.retain(|_, (h, _)| *h != handle);
         for (id, pos) in positions {
             self.coarse.insert(*id, (handle, *pos));
-            if !self.names.contains_key(id) && self.asked.insert(*id) {
-                self.to_ask.push(*id);
-            }
+            self.ask_name(*id);
         }
     }
 
@@ -456,38 +702,139 @@ impl World {
         self.typing
             .iter()
             .filter(|id| **id != self.agent)
-            .map(|id| self.name_of(*id))
+            .map(|id| self.list_name(*id))
             .collect()
     }
 
-    pub fn take_name_requests(&mut self) -> Vec<Uuid> {
-        std::mem::take(&mut self.to_ask)
+    pub fn take_legacy_name_requests(&mut self) -> Vec<Uuid> {
+        std::mem::take(&mut self.legacy_to_ask)
+    }
+
+    /// Drains pending `GetDisplayNames` requests once the region has granted
+    /// the capability; holds them while seed capabilities are still arriving.
+    pub fn take_display_name_requests(&mut self) -> Vec<Uuid> {
+        if !self.display_names_cap {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.display_to_ask)
+    }
+
+    pub fn ask_legacy_only(&mut self, id: Uuid) {
+        if !id.is_nil() && !self.names.contains_key(&id) && self.legacy_asked.insert(id) {
+            self.legacy_to_ask.push(id);
+        }
     }
 
     pub fn ask_name(&mut self, id: Uuid) {
-        if !id.is_nil() && !self.names.contains_key(&id) && self.asked.insert(id) {
-            self.to_ask.push(id);
+        if id.is_nil() {
+            return;
+        }
+        self.ask_legacy_only(id);
+        if self.names.get(&id).is_none_or(|n| n.temporary) && self.display_asked.insert(id) {
+            self.display_to_ask.push(id);
         }
     }
 
-    pub fn name_of(&self, id: Uuid) -> String {
-        if let Some((display, _)) = self.names.get(&id) {
-            return display.clone();
+    /// Re-queues ids when `RequestDisplayNames` raced a region change before
+    /// capabilities were ready, and ensures legacy names are fetched.
+    pub fn on_display_names_failed(&mut self, ids: &[Uuid]) {
+        for &id in ids {
+            self.ask_legacy_only(id);
+            if !self.display_names_cap && self.display_asked.remove(&id) {
+                self.ask_name(id);
+            }
         }
+    }
+
+    /// Seeds a temporary legacy name from a packet's `from_name` / `ObjectUpdate`
+    /// and queues `GetDisplayNames` if we do not yet have a People API record.
+    pub fn note_sender_name(&mut self, id: Uuid, from_name: &str) {
+        if id.is_nil() {
+            return;
+        }
+        let trimmed = from_name.trim();
+        if !trimmed.is_empty() && !self.names.contains_key(&id) {
+            self.legacy_asked.insert(id);
+            self.apply_name(id, AvatarName::from_string(trimmed), true);
+        }
+        self.ask_name(id);
+    }
+
+    pub fn set_legacy_name(&mut self, id: Uuid, first: &str, last: &str) {
+        if id.is_nil() || self.names.get(&id).is_some_and(|n| !n.temporary) {
+            return;
+        }
+        self.legacy_asked.insert(id);
+        self.apply_name(id, AvatarName::from_legacy(first, last), true);
+    }
+
+    pub fn set_display_name(&mut self, data: &AvatarNameData) {
+        if data.id.is_nil() {
+            return;
+        }
+        self.legacy_asked.insert(data.id);
+        self.display_asked.insert(data.id);
+        let upgrade_lines = self.names.get(&data.id).is_none_or(|n| n.temporary);
+        let next = AvatarName::from_data(data, self.names.get(&data.id));
+        self.apply_name(data.id, next, upgrade_lines);
+    }
+
+    fn apply_name(&mut self, id: Uuid, name: AvatarName, upgrade_lines: bool) {
+        self.names.insert(id, name);
+        let title = self.list_name(id);
+        let complete = self.chat_name(id);
+        for b in &mut self.buffers {
+            if b.kind == BufferKind::Im(id) {
+                b.title.clone_from(&title);
+            }
+            if upgrade_lines {
+                for line in &mut b.lines {
+                    if let Some((speaker, fmt)) = line.speaker
+                        && speaker == id
+                    {
+                        line.who = fmt.apply(complete.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compact, uniform name for lists (Radar, Friends, Go, left chat rail).
+    pub fn list_name(&self, id: Uuid) -> String {
+        if let Some(n) = self.names.get(&id) {
+            return n.format_list(self.list_format);
+        }
+        self.fallback_name(id)
+    }
+
+    /// Complete name (`Display Name (username)` with smart deduplication) for
+    /// chat messages, IM headers and the status bar.
+    pub fn chat_name(&self, id: Uuid) -> String {
+        if let Some(n) = self.names.get(&id) {
+            return n.complete_name();
+        }
+        self.fallback_name(id)
+    }
+
+    /// Complete name when cached, else a trimmed fallback from the packet.
+    pub fn chat_name_or(&self, id: Uuid, fallback: &str) -> String {
+        if let Some(n) = self.names.get(&id) {
+            return n.complete_name();
+        }
+        let trimmed = strip_resident(fallback);
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            self.fallback_name(id)
+        }
+    }
+
+    fn fallback_name(&self, id: Uuid) -> String {
         self.by_id
             .get(&id)
             .and_then(|k| self.objects.get(k))
             .and_then(|o| o.name.clone())
             .unwrap_or_else(|| "…".into())
-    }
-
-    pub fn set_name(&mut self, id: Uuid, display: String, username: String) {
-        for b in &mut self.buffers {
-            if b.kind == BufferKind::Im(id) {
-                b.title.clone_from(&display);
-            }
-        }
-        self.names.insert(id, (display, username));
     }
 
     /// The object the agent sits on.
@@ -541,7 +888,8 @@ impl World {
     }
 
     fn entry(&self, id: Uuid, pos: DVec3, me: DVec3, sitting: bool, coarse: bool) -> Nearby {
-        let (name, username) = self.names.get(&id).cloned().unwrap_or_else(|| (self.name_of(id), String::new()));
+        let name = self.list_name(id);
+        let username = self.names.get(&id).map(|n| n.username.clone()).unwrap_or_default();
         Nearby {
             id,
             name,
@@ -862,7 +1210,70 @@ mod tests {
             vec!["Lady Ash\nHP 100".to_owned(), "child line".to_owned()]
         );
         assert_eq!(w.killed(h, &[12]), vec![Uuid::from_u128(30)]);
-        assert_eq!(w.take_name_requests().len(), 3);
+        assert_eq!(w.take_legacy_name_requests(), vec![Uuid::from_u128(3)]);
+        assert!(w.take_display_name_requests().is_empty());
+        w.display_names_cap = true;
+        assert_eq!(w.take_display_name_requests().len(), 3);
+    }
+
+    #[test]
+    fn tui_three_tier_avatar_names_and_deduplication() {
+        let ney_id = Uuid::parse_str("d8f7f157-068a-4555-9ee4-ba9821fbe9bc").expect("uuid");
+        let ney = AvatarName::from_data(
+            &AvatarNameData {
+                id: ney_id,
+                username: "fae.charm".into(),
+                display_name: "иєу кσяνíη иєρєnthє".into(),
+                legacy_first: "Fae".into(),
+                legacy_last: "Charm".into(),
+                is_default: false,
+                next_update: 0.0,
+            },
+            None,
+        );
+        assert_eq!(ney.format_list(ListNameFormat::Legacy), "Fae Charm");
+        assert_eq!(ney.format_list(ListNameFormat::Username), "fae.charm");
+        assert_eq!(ney.complete_name(), "иєу кσяνíη иєρєnthє (fae.charm)");
+        assert_eq!(ney.account_line(), "Fae Charm (fae.charm)");
+
+        // Even when is_default is false because someone manually set their
+        // display name to their own legacy name, "(kit.ristow)" is omitted.
+        let kit = AvatarName::from_data(
+            &AvatarNameData {
+                id: Uuid::from_u128(2),
+                username: "kit.ristow".into(),
+                display_name: "Kit Ristow".into(),
+                legacy_first: "Kit".into(),
+                legacy_last: "Ristow".into(),
+                is_default: false,
+                next_update: 0.0,
+            },
+            None,
+        );
+        assert_eq!(kit.complete_name(), "Kit Ristow");
+        assert_eq!(kit.account_line(), "Kit Ristow (kit.ristow)");
+
+        let kit_alt = AvatarName::from_data(
+            &AvatarNameData {
+                id: Uuid::from_u128(3),
+                username: "before.sunrise".into(),
+                display_name: "Kit Ristow".into(),
+                legacy_first: "Before".into(),
+                legacy_last: "Sunrise".into(),
+                is_default: false,
+                next_update: 0.0,
+            },
+            None,
+        );
+        assert_eq!(kit_alt.complete_name(), "Kit Ristow (before.sunrise)");
+
+        let resident = AvatarName::from_legacy("llSay", "Resident");
+        assert_eq!(resident.format_list(ListNameFormat::Legacy), "llSay");
+        assert_eq!(resident.complete_name(), "llSay");
+
+        assert_eq!(dedup_object_sender("Kit Ristow (kit.ristow)"), "Kit Ristow");
+        assert_eq!(dedup_object_sender("Ney Korvin (fae.charm)"), "Ney Korvin (fae.charm)");
+        assert_eq!(dedup_object_sender("305 HUD (v1.1.5)"), "305 HUD (v1.1.5)");
     }
 
     #[test]

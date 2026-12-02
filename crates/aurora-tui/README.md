@@ -52,7 +52,7 @@ configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
 - `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
 - `r` radar · `p` inspect · `f` friends · `a` go · `s` show/hide the sidebar
 - In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
-  row, `m` IM, `t` offer teleport, `T` request a teleport
+  row, `p` inspect, `m` IM, `t` offer teleport, `T` request a teleport
 - `n`/`N` next/previous stand · `A` AO on/off · `S` AO sits on/off
 - `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
 - `Ctrl+C` twice: log out and quit
@@ -66,22 +66,43 @@ There is no walking with the arrow keys: the sidebar lists places instead,
 each one read as a single line of plain text, and the terminal cursor sits
 on the selected line for screen readers.
 
-- **Radar**: nearby avatars by range, "name, 12 m north-east, 3 m up,
-  sitting, typing". `Enter` opens Inspect.
-- **Inspect**: the avatar's names, place, friend state and the hover text of
-  their attachments (titlers).
-- **Friends**: online first, then by name. `Enter` opens an IM, `T` an IM
-  ready to send `/tprequest`, `t` offers a teleport.
+- **Radar**: nearby avatars by range, using their account's legacy name by
+  default ("Fae Charm, 12 m north-east, 3 m up, sitting, typing") so lists stay
+  compact, uniform and readable. `Enter` opens Inspect.
+- **Inspect**: all three levels of Second Life identity — display name,
+  legacy name + username, and avatar UUID — plus place, friend state and the
+  hover text of their attachments (titlers).
+- **Friends**: online first, then alphabetically by account name. `Enter` opens
+  an IM, `p` inspects, `T` opens an IM ready to send `/tprequest`, `t` offers
+  a teleport. Chat transcripts, IM headers and the status bar show the
+  complete Firestorm-style name (`Display Name (username)`, omitting a
+  redundant `(username)` when both match, such as `Kit Ristow`).
 - **Go**: things to sit on, named after their object ("Bar stool: Left seat,
   sit: Relax, text: …") with where they are; until the simulator sends the
   object's name the line says so. Then people within 100 m: `Enter`
   teleports 1.5 m in front of them, facing them (a parcel landing point can
   still move you). Then the AO sets.
 
-Posts longer than 1023 UTF-8 bytes are split on sentence or word boundaries
-(never inside a character), with `...` continuation markers and a 375 ms pause
-between parts; the composer shows `[1420B -> 2 parts]` while you type. An
-emote keeps its `/me` on every part.
+Mouse support is enabled automatically:
+
+- Click a chat in the left rail or a sidebar tab to switch to it.
+  In a narrow pane, click the chat name above the composer to open a chat
+  picker instead.
+- Click a sidebar row to select it; double-click or press **Open** to act.
+  Selecting a seat or a person once never sits or teleports you.
+- The sidebar's **IM**, **Offer TP** and **Request TP** buttons act on the
+  selected person.
+- Scroll over chat to read earlier messages, or over the sidebar to select
+  its rows. Scroll over the left rail to switch chats.
+- Click in the composer to position the cursor, and **Send** to send.
+- Dialog buttons and palette results are clickable; **[x]** closes an overlay.
+  Hold Shift for your terminal's native text selection/copy (depending on
+  the terminal and Zellij mouse settings).
+
+Posts longer than 1023 UTF-8 bytes are split transparently on sentence or
+word boundaries (never inside a character), with `...` continuation markers
+and a 375 ms pause between parts. An emote keeps its `/me` on every part.
+There is no byte or split counter in the composer.
 
 Script dialogs, text boxes, permission requests, inventory offers and
 teleport lures are queued. They never take the keyboard while the composer
@@ -100,6 +121,7 @@ bandwidth = 300
 rlva = false
 split_delay_ms = 375
 sidebar = true
+list_names = "legacy"  # "legacy" (default), "username", "display" or "complete"
 
 [afk]
 minutes = 15           # automatic AFK after this idle time (0: never)

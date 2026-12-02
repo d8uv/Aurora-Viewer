@@ -27,7 +27,7 @@ use crate::friends::Friends;
 use crate::inventory::{self, Inventory};
 use crate::outfit::{self, Outfit};
 use crate::rlva::{Effect, Rlva};
-use crate::world::{self, BufferKind, Line, LineKind, World, clock};
+use crate::world::{self, BufferKind, Line, LineKind, SpeakerFmt, World, clock};
 use aurora_i18n::tr;
 use aurora_net::{
     AGENT_STATE_TYPING, AgentControls, ChatMessage, ChatSourceType, ChatType, InstantMessage, LoginResponse, NetCommand, NetEvent,
@@ -93,6 +93,7 @@ pub enum Row {
 pub enum Filter {
     All,
     Outfits,
+    Buffers,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,15 +302,11 @@ impl App {
     pub fn new(login: &LoginResponse, config: Config, rlva: bool, now: Instant) -> App {
         let agent = login.agent_id;
         let mut world = World::new(agent);
+        world.list_format = config.list_names;
         world.main_region(login.region_handle());
         let skeleton = aurora_net::inventory::parse_skeleton(&login.raw["inventory-skeleton"]);
-        let first = login.first_name.clone();
-        let username = if login.last_name.is_empty() || login.last_name == "Resident" {
-            first.to_lowercase()
-        } else {
-            format!("{}.{}", first.to_lowercase(), login.last_name.to_lowercase())
-        };
-        world.set_name(agent, first.clone(), username.clone());
+        world.set_legacy_name(agent, &login.first_name, &login.last_name);
+        world.ask_name(agent);
         let mut app = App {
             world,
             inv: Inventory::new(login.inventory_root, skeleton),
@@ -360,8 +357,9 @@ impl App {
             notecards: HashMap::new(),
             asked_items: HashSet::new(),
             handshake: false,
-            my_names: vec![first, username],
+            my_names: Vec::new(),
         };
+        app.refresh_my_names();
         // The sidekick only needs the agent's own region: neighbours bring
         // objects and avatars nobody can see from a terminal.
         app.out.push(NetCommand::RefuseNeighbourRegions(true));
@@ -393,10 +391,38 @@ impl App {
         self.dirty = true;
     }
 
+    fn refresh_my_names(&mut self) {
+        let Some(me) = self.world.names.get(&self.agent()).cloned() else {
+            return;
+        };
+        let mut names = me.search_terms();
+        if !me.legacy_first.is_empty() && !me.legacy_first.eq_ignore_ascii_case("resident") {
+            names.push(me.legacy_first.clone());
+        }
+        for word in me.display_label().split_whitespace() {
+            let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+            if trimmed.chars().count() >= 4
+                && !matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "resident" | "with" | "from" | "that" | "this"
+                )
+                && !names.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                names.push(trimmed.to_owned());
+            }
+        }
+        self.my_names = names;
+    }
+
     fn line(who: String, text: String, kind: LineKind, mention: bool) -> Line {
+        Self::spoken_line(who, None, text, kind, mention)
+    }
+
+    fn spoken_line(who: String, speaker: Option<(Uuid, SpeakerFmt)>, text: String, kind: LineKind, mention: bool) -> Line {
         Line {
             time: clock(),
             who,
+            speaker,
             text,
             kind,
             mention,
@@ -477,6 +503,9 @@ impl App {
     // ---- palette ---------------------------------------------------------
 
     pub fn entries(&self, filter: Filter) -> Vec<Entry> {
+        if filter == Filter::Buffers {
+            return self.buffer_entries();
+        }
         let mut out: Vec<Entry> = outfit::saved_outfits(&self.inv)
             .into_iter()
             .map(|(id, name)| Entry {
@@ -535,14 +564,21 @@ impl App {
                 action: Action::Group(*id),
             });
         }
-        for (i, b) in self.world.buffers.iter().enumerate() {
-            out.push(Entry {
+        out.extend(self.buffer_entries());
+        out
+    }
+
+    fn buffer_entries(&self) -> Vec<Entry> {
+        self.world
+            .buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| Entry {
                 kind: tr!("tui-kind-buffer"),
                 label: b.title.clone(),
                 action: Action::Buffer(i),
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     pub fn palette_matches(&self, query: &str, filter: Filter) -> Vec<Entry> {
@@ -622,7 +658,7 @@ impl App {
     }
 
     fn im_buffer(&mut self, to: Uuid) -> usize {
-        let title = self.world.name_of(to);
+        let title = self.world.list_name(to);
         self.world.ask_name(to);
         let agent = self.agent();
         let i = self.world.buffer(BufferKind::Im(to), || title);
@@ -692,11 +728,17 @@ impl App {
             NetEvent::MainRegionChanged { handle } => {
                 self.world.main_region(handle);
             }
+            NetEvent::Capabilities { handle, caps } => {
+                if handle == self.world.region {
+                    self.world.display_names_cap = caps.contains_key("GetDisplayNames");
+                }
+            }
             NetEvent::AgentMovementComplete { position, .. } => self.world.position = position,
             NetEvent::ObjectProperties(props) => self.world.set_props(&props),
             NetEvent::FriendsOnline { ids, online } => {
                 for id in self.friends.set_online(&ids, online) {
-                    let name = self.world.name_of(id);
+                    self.world.ask_name(id);
+                    let name = self.world.chat_name(id);
                     self.system(if online {
                         tr!("tui-friend-online", name = name)
                     } else {
@@ -706,7 +748,7 @@ impl App {
             }
             NetEvent::FriendshipTerminated(id) => {
                 if self.friends.remove(id) {
-                    self.system(tr!("tui-friendship-ended", name = self.world.name_of(id)));
+                    self.system(tr!("tui-friendship-ended", name = self.world.chat_name(id)));
                 }
             }
             NetEvent::ObjectUpdates { handle, objects } => self.world.object_updates(handle, &objects),
@@ -746,9 +788,14 @@ impl App {
                     self.joined.insert(inv.session);
                 }
                 if inv.from != self.agent() && !inv.message.is_empty() {
+                    if !inv.from.is_nil() {
+                        self.world.note_sender_name(inv.from, &inv.from_name);
+                    }
                     let mention = world::mentions(&inv.message, &self.my_names);
                     let (text, kind) = Self::emote_split(&inv.message);
-                    self.push_line(i, Self::line(inv.from_name.clone(), text, kind, mention));
+                    let who = self.world.chat_name_or(inv.from, &inv.from_name);
+                    let speaker = (!inv.from.is_nil()).then_some((inv.from, SpeakerFmt::Plain));
+                    self.push_line(i, Self::spoken_line(who, speaker, text, kind, mention));
                     self.ring_mention(mention);
                 }
             }
@@ -785,23 +832,31 @@ impl App {
                 self.groups.remove(&id);
             }
             NetEvent::Names(names) => {
+                let me = self.agent();
                 for (id, first, last) in names {
-                    if self.world.names.contains_key(&id) {
-                        continue;
+                    self.world.set_legacy_name(id, &first, &last);
+                    if id == me {
+                        self.refresh_my_names();
                     }
-                    let resident = last.is_empty() || last == "Resident";
-                    let display = if resident { first.clone() } else { format!("{first} {last}") };
-                    let username = if resident {
-                        first.to_lowercase()
-                    } else {
-                        format!("{}.{}", first.to_lowercase(), last.to_lowercase())
-                    };
-                    self.world.set_name(id, display, username);
                 }
             }
-            NetEvent::DisplayNames { names, .. } => {
-                for n in names {
-                    self.world.set_name(n.id, n.display_name, n.username);
+            NetEvent::DisplayNames { names, bad_ids, .. } => {
+                let me = self.agent();
+                for n in &names {
+                    self.world.set_display_name(n);
+                    if n.id == me {
+                        self.refresh_my_names();
+                    }
+                }
+                for id in bad_ids {
+                    self.world.ask_legacy_only(id);
+                }
+            }
+            NetEvent::DisplayNamesFailed(ids) => self.world.on_display_names_failed(&ids),
+            NetEvent::DisplayNameUpdate { name, .. } => {
+                self.world.set_display_name(&name);
+                if name.id == self.agent() {
+                    self.refresh_my_names();
                 }
             }
             NetEvent::TeleportStarted { .. } => self.system(tr!("tui-teleport-started")),
@@ -969,13 +1024,9 @@ impl App {
         }
         if m.source_type == ChatSourceType::Agent {
             self.world.set_typing(m.source_id, false);
-            self.world.ask_name(m.source_id);
+            self.world.note_sender_name(m.source_id, &m.from_name);
         }
         let ours = m.source_id == self.agent();
-        let name = match m.source_type {
-            ChatSourceType::Agent if self.world.names.contains_key(&m.source_id) => self.world.name_of(m.source_id),
-            _ => m.from_name.clone(),
-        };
         let (text, mut kind) = Self::emote_split(&m.message);
         if ours && kind == LineKind::Say {
             kind = LineKind::Own;
@@ -986,13 +1037,21 @@ impl App {
             (ChatSourceType::Object, _) if kind == LineKind::Say => kind = LineKind::Object,
             _ => {}
         }
-        let who = match m.chat_type {
-            ChatType::Whisper if kind != LineKind::Emote => tr!("tui-whispers", name = name),
-            ChatType::Shout if kind != LineKind::Emote => tr!("tui-shouts", name = name),
-            _ => name,
+        let fmt = match m.chat_type {
+            ChatType::Whisper if kind != LineKind::Emote => SpeakerFmt::Whisper,
+            ChatType::Shout if kind != LineKind::Emote => SpeakerFmt::Shout,
+            _ => SpeakerFmt::Plain,
+        };
+        let (who, speaker) = match m.source_type {
+            ChatSourceType::Agent if !m.source_id.is_nil() => (
+                fmt.apply(self.world.chat_name_or(m.source_id, &m.from_name)),
+                Some((m.source_id, fmt)),
+            ),
+            ChatSourceType::Object => (fmt.apply(world::dedup_object_sender(&m.from_name)), None),
+            _ => (fmt.apply(m.from_name.clone()), None),
         };
         let mention = !ours && world::mentions(&text, &self.my_names);
-        self.push_line(0, Self::line(who, text, kind, mention));
+        self.push_line(0, Self::spoken_line(who, speaker, text, kind, mention));
         self.ring_mention(mention);
         if !ours && self.afk && self.config.bell.local_when_afk {
             self.bell = true;
@@ -1002,6 +1061,12 @@ impl App {
     fn on_im(&mut self, m: InstantMessage) {
         let from = m.from_agent_id;
         let me = self.agent();
+        if !from.is_nil()
+            && m.from_name != "Second Life"
+            && !matches!(m.dialog, im::GROUP_INVITATION | im::FROM_TASK | im::TASK_INVENTORY_OFFERED)
+        {
+            self.world.note_sender_name(from, &m.from_name);
+        }
         match m.dialog {
             im::TYPING_START | im::TYPING_STOP => {
                 if let Some(i) = self.world.find(BufferKind::Im(from)) {
@@ -1016,13 +1081,14 @@ impl App {
                 self.world.buffers[i].typing = false;
                 self.world.buffers[i].session = m.session_id;
                 let (text, kind) = Self::emote_split(&m.message);
-                let (who, kind) = if m.dialog == im::BUSY_AUTO_RESPONSE {
-                    (tr!("tui-auto-response", name = m.from_name.clone()), LineKind::System)
+                let base = self.world.chat_name_or(from, &m.from_name);
+                let (who, fmt, kind) = if m.dialog == im::BUSY_AUTO_RESPONSE {
+                    (SpeakerFmt::AutoResponse.apply(base), SpeakerFmt::AutoResponse, LineKind::System)
                 } else {
-                    (m.from_name.clone(), kind)
+                    (base, SpeakerFmt::Plain, kind)
                 };
                 let text = if m.offline { tr!("tui-offline-im", text = text) } else { text };
-                self.push_line(i, Self::line(who, text, kind, true));
+                self.push_line(i, Self::spoken_line(who, Some((from, fmt)), text, kind, true));
                 if self.config.bell.im {
                     self.bell = true;
                 }
@@ -1054,11 +1120,13 @@ impl App {
                 self.world.buffers[i].session = session;
                 let mention = world::mentions(&m.message, &self.my_names);
                 let (text, kind) = Self::emote_split(&m.message);
-                self.push_line(i, Self::line(m.from_name.clone(), text, kind, mention));
+                let who = self.world.chat_name_or(from, &m.from_name);
+                let speaker = (!from.is_nil()).then_some((from, SpeakerFmt::Plain));
+                self.push_line(i, Self::spoken_line(who, speaker, text, kind, mention));
                 self.ring_mention(mention);
             }
             im::FROM_TASK => {
-                let line = Self::line(m.from_name.clone(), m.message, LineKind::Object, false);
+                let line = Self::line(world::dedup_object_sender(&m.from_name), m.message, LineKind::Object, false);
                 self.push_line(0, line);
             }
             im::MESSAGEBOX | im::CONSOLE_AND_CHAT_HISTORY => self.system(m.message),
@@ -1069,7 +1137,12 @@ impl App {
                 } else {
                     dialogs::offered_object(&m.binary_bucket).map_or(-1, |(t, _)| t)
                 };
-                let title = tr!("tui-offer-title", name = m.from_name.clone());
+                let sender = if task {
+                    m.from_name.clone()
+                } else {
+                    self.world.chat_name_or(from, &m.from_name)
+                };
+                let title = tr!("tui-offer-title", name = sender);
                 let kind = Kind::Offer {
                     from,
                     transaction: m.session_id,
@@ -1079,7 +1152,7 @@ impl App {
                 self.prompt(title, m.message, kind, self.config.bell.im, Instant::now());
             }
             im::LURE_USER | im::GODLIKE_LURE_USER => {
-                let title = tr!("tui-lure-title", name = m.from_name.clone());
+                let title = tr!("tui-lure-title", name = self.world.chat_name_or(from, &m.from_name));
                 let kind = Kind::Lure {
                     from,
                     lure: m.session_id,
@@ -1095,18 +1168,26 @@ impl App {
                 };
                 self.prompt(title, m.message, kind, self.config.bell.im, Instant::now());
             }
-            im::GROUP_NOTICE => self.system(tr!("tui-group-notice", name = m.from_name, text = m.message)),
-            im::INVENTORY_ACCEPTED => self.system(tr!("tui-offer-accepted", name = m.from_name)),
-            im::INVENTORY_DECLINED => self.system(tr!("tui-offer-declined", name = m.from_name)),
-            im::LURE_DECLINED => self.system(tr!("tui-lure-declined", name = m.from_name)),
-            im::FRIENDSHIP_OFFERED => self.system(tr!("tui-friendship-offered", name = m.from_name)),
+            im::GROUP_NOTICE => self.system(tr!(
+                "tui-group-notice",
+                name = self.world.chat_name_or(from, &m.from_name),
+                text = m.message
+            )),
+            im::INVENTORY_ACCEPTED => self.system(tr!("tui-offer-accepted", name = self.world.chat_name_or(from, &m.from_name))),
+            im::INVENTORY_DECLINED => self.system(tr!("tui-offer-declined", name = self.world.chat_name_or(from, &m.from_name))),
+            im::LURE_DECLINED => self.system(tr!("tui-lure-declined", name = self.world.chat_name_or(from, &m.from_name))),
+            im::FRIENDSHIP_OFFERED => self.system(tr!("tui-friendship-offered", name = self.world.chat_name_or(from, &m.from_name))),
             // LLAvatarTracker::formFriendship.
             im::FRIENDSHIP_ACCEPTED => {
                 self.friends.form(m.from_agent_id);
                 self.world.ask_name(m.from_agent_id);
-                self.system(tr!("tui-friendship-accepted", name = m.from_name));
+                self.system(tr!("tui-friendship-accepted", name = self.world.chat_name_or(from, &m.from_name)));
             }
-            im::TELEPORT_REQUEST => self.system(tr!("tui-teleport-request", name = m.from_name, text = m.message)),
+            im::TELEPORT_REQUEST => self.system(tr!(
+                "tui-teleport-request",
+                name = self.world.chat_name_or(from, &m.from_name),
+                text = m.message
+            )),
             other => log::debug!("IM dialog {other} from {from} ignored"),
         }
     }
@@ -1226,10 +1307,17 @@ impl App {
         self.send_paced(cmds, now);
         let i = self.im_buffer(to);
         let (body, kind) = Self::emote_split(text);
-        let me = self.world.name_of(self.agent());
+        let me = self.agent();
+        let who = self.world.chat_name(me);
         self.push_line(
             i,
-            Self::line(me, body, if kind == LineKind::Say { LineKind::Own } else { kind }, false),
+            Self::spoken_line(
+                who,
+                Some((me, SpeakerFmt::Plain)),
+                body,
+                if kind == LineKind::Say { LineKind::Own } else { kind },
+                false,
+            ),
         );
     }
 
@@ -1254,10 +1342,17 @@ impl App {
         self.send_paced(cmds, now);
         if let Some(i) = self.world.find(BufferKind::Session(session)) {
             let (body, kind) = Self::emote_split(text);
-            let me = self.world.name_of(self.agent());
+            let me = self.agent();
+            let who = self.world.chat_name(me);
             self.push_line(
                 i,
-                Self::line(me, body, if kind == LineKind::Say { LineKind::Own } else { kind }, false),
+                Self::spoken_line(
+                    who,
+                    Some((me, SpeakerFmt::Plain)),
+                    body,
+                    if kind == LineKind::Say { LineKind::Own } else { kind },
+                    false,
+                ),
             );
         }
     }
@@ -1411,24 +1506,24 @@ impl App {
         true
     }
 
-    /// Someone nearby or a friend, by part of their name, or a UUID.
+    /// Someone nearby or a friend, by part of any of their names, or a UUID.
     fn find_person(&self, query: &str) -> Option<Uuid> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return None;
         }
-        let matches = |name: &str, username: &str| name.to_lowercase().contains(&q) || username.to_lowercase().contains(&q);
+        let matches_id = |id: &Uuid| {
+            self.world
+                .names
+                .get(id)
+                .is_some_and(|n| n.search_terms().iter().any(|t| t.to_lowercase().contains(&q)))
+        };
         self.world
             .radar()
             .into_iter()
-            .find(|n| matches(&n.name, &n.username))
+            .find(|n| n.name.to_lowercase().contains(&q) || matches_id(&n.id))
             .map(|n| n.id)
-            .or_else(|| {
-                self.friends.ids().find(|id| {
-                    let (name, username) = self.world.names.get(id).cloned().unwrap_or_default();
-                    matches(&name, &username)
-                })
-            })
+            .or_else(|| self.friends.ids().find(|id| matches_id(id)))
             .or_else(|| Uuid::parse_str(query.trim()).ok())
     }
 
@@ -1443,7 +1538,7 @@ impl App {
     /// LLAvatarActions::teleportRequest: only an online friend, or someone
     /// who is not a friend (canRequestTeleport).
     fn request_teleport(&mut self, to: Uuid, message: &str) {
-        let name = self.world.name_of(to);
+        let name = self.world.chat_name(to);
         if !self.friends.can_request_teleport(to) {
             return self.system(tr!("tui-tprequest-offline", name = name));
         }
@@ -1469,7 +1564,7 @@ impl App {
             m => m.to_owned(),
         };
         self.out.push(NetCommand::OfferTeleport { to: vec![to], message });
-        self.system(tr!("tui-lure-sent", name = self.world.name_of(to)));
+        self.system(tr!("tui-lure-sent", name = self.world.chat_name(to)));
     }
 
     /// Teleport a step in front of someone in the region, facing them
@@ -1478,7 +1573,7 @@ impl App {
         if !self.rlva.can_teleport() {
             return self.system(tr!("tui-rlva-blocked"));
         }
-        let name = self.world.name_of(id);
+        let name = self.world.chat_name(id);
         let Some((position, look_at)) = self.world.in_front_of(id) else {
             return self.system(tr!("tui-teleport-avatar-unknown", name = name));
         };
@@ -1626,10 +1721,13 @@ impl App {
         let worn = self.world.worn_items();
         let cmds = self.outfit.update(&mut self.inv, &worn, self.handshake, now);
         self.out.extend(cmds);
-        let names = self.world.take_name_requests();
-        if !names.is_empty() {
-            self.out.push(NetCommand::RequestNames(names.clone()));
-            self.out.push(NetCommand::RequestDisplayNames(names));
+        let legacy = self.world.take_legacy_name_requests();
+        if !legacy.is_empty() {
+            self.out.push(NetCommand::RequestNames(legacy));
+        }
+        let display = self.world.take_display_name_requests();
+        if !display.is_empty() {
+            self.out.push(NetCommand::RequestDisplayNames(display));
         }
         if self.config.afk_minutes > 0
             && !self.afk
@@ -1692,16 +1790,20 @@ impl App {
         self.dirty = true;
     }
 
-    /// Returns true when the screen needs a redraw.
-    pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> bool {
-        if key.kind == KeyEventKind::Release {
-            return false;
-        }
+    pub fn note_activity(&mut self, now: Instant) {
         self.last_input = now;
         if self.afk_auto {
             self.set_afk(false, false);
         }
         self.dirty = true;
+    }
+
+    /// Returns true when the screen needs a redraw.
+    pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        self.note_activity(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             if self.quit_armed.is_some() || self.offline {
@@ -1847,7 +1949,7 @@ impl App {
         self.cursor = self.input.len();
     }
 
-    /// Tab completes the word before the cursor with a nearby name.
+    /// Tab completes the word before the cursor with a nearby or friend name.
     fn complete_name(&mut self) {
         let before = &self.input[..self.cursor];
         let start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
@@ -1859,7 +1961,18 @@ impl App {
             .world
             .radar()
             .into_iter()
-            .find_map(|n| [n.name, n.username].into_iter().find(|s| s.to_lowercase().starts_with(&word)));
+            .map(|n| n.id)
+            .chain(self.friends.sorted(|id| self.world.list_name(id)))
+            .find_map(|id| {
+                self.world
+                    .names
+                    .get(&id)
+                    .and_then(|n| n.search_terms().into_iter().find(|s| s.to_lowercase().starts_with(&word)))
+                    .or_else(|| {
+                        let fallback = self.world.list_name(id);
+                        fallback.to_lowercase().starts_with(&word).then_some(fallback)
+                    })
+            });
         if let Some(name) = found {
             self.input.replace_range(start..self.cursor, &name);
             self.cursor = start + name.len();
@@ -1898,7 +2011,15 @@ impl App {
             KeyCode::Char('r') => self.toggle_tab(Tab::Radar),
             KeyCode::Char('a') => self.toggle_tab(Tab::Go),
             KeyCode::Char('f') => self.toggle_tab(Tab::Friends),
-            KeyCode::Char('p') => self.toggle_tab(Tab::Inspect),
+            KeyCode::Char('p') => {
+                if self.tab != Tab::Inspect
+                    && let Some(id) = self.im_target()
+                {
+                    self.inspect = Some(id);
+                    self.world.ask_name(id);
+                }
+                self.toggle_tab(Tab::Inspect);
+            }
             KeyCode::Char('s') => {
                 self.sidebar = !self.sidebar;
                 if !self.sidebar {
@@ -1961,7 +2082,7 @@ impl App {
             Tab::Inspect => Vec::new(),
             Tab::Friends => self
                 .friends
-                .sorted(|id| self.world.name_of(id))
+                .sorted(|id| self.world.list_name(id))
                 .into_iter()
                 .map(Row::Friend)
                 .collect(),
@@ -2025,6 +2146,13 @@ impl App {
                 }
                 None => {}
             },
+            KeyCode::Char('p') if self.tab != Tab::Inspect && person.is_some() => {
+                if let Some(id) = person {
+                    self.inspect = Some(id);
+                    self.world.ask_name(id);
+                    self.tab = Tab::Inspect;
+                }
+            }
             KeyCode::Char('m') if person.is_some() => {
                 if let Some(id) = person {
                     self.open_im(id);
@@ -2173,23 +2301,6 @@ impl App {
         }
         true
     }
-
-    /// `[1420B -> 2 parts]`: what Enter would send from Local.
-    pub fn badge(&self) -> Option<(usize, usize)> {
-        let text = self.input.as_str();
-        if text.is_empty() {
-            return None;
-        }
-        let parts = match self.world.buffers[self.current].kind {
-            BufferKind::Local | BufferKind::System => match plan_local(text, self.last_channel) {
-                Ok(p) if p.emote => composer::parts_with("/me ", &p.body).len(),
-                Ok(p) if p.channel == 0 => composer::parts(&p.body).len(),
-                _ => 1,
-            },
-            _ => composer::parts(text).len(),
-        };
-        Some((text.len(), parts))
-    }
 }
 
 fn prev_boundary(s: &str, i: usize) -> usize {
@@ -2249,5 +2360,102 @@ mod tests {
         assert_eq!(next_boundary(s, 1), 3);
         assert_eq!(prev_boundary(s, 7), 3);
         assert_eq!(prev_boundary(s, 0), 0);
+    }
+
+    #[test]
+    fn tui_login_and_chat_names_wait_for_display_name_capability() {
+        use std::sync::Arc;
+
+        let now = Instant::now();
+        let mut login = crate::login::offline();
+        login.agent_id = Uuid::from_u128(100);
+        login.first_name = "Cody".into();
+        login.last_name = "Woodhen".into();
+        let mut app = App::new(&login, Config::default(), false, now);
+
+        // Immediately at login: full legacy name ("Cody Woodhen"), never bare "Cody".
+        assert_eq!(app.world.chat_name(app.agent()), "Cody Woodhen");
+        assert_eq!(app.world.list_name(app.agent()), "Cody Woodhen");
+
+        // First tick before Capabilities: GetDisplayNames must not fire and fail early.
+        app.tick(now);
+        assert!(!app.out.iter().any(|c| matches!(c, NetCommand::RequestDisplayNames(_))));
+        app.out.clear();
+
+        // Chat arrives from Ney before GetDisplayNames is ready: starts with legacy
+        // name, then upgrades to "Display Name (username)" once capabilities + reply arrive.
+        let ney = Uuid::parse_str("d8f7f157-068a-4555-9ee4-ba9821fbe9bc").expect("uuid");
+        app.on_net(
+            NetEvent::Chat(ChatMessage {
+                region: Some(app.world.region),
+                from_name: "Fae Charm".into(),
+                source_id: ney,
+                owner_id: ney,
+                source_type: ChatSourceType::Agent,
+                chat_type: ChatType::Normal,
+                position: Vec3::ZERO,
+                message: "(( hi Carter! ))".into(),
+            }),
+            now,
+        );
+        assert_eq!(app.world.buffers[0].lines.back().expect("line").who, "Fae Charm");
+
+        let mut caps = HashMap::new();
+        caps.insert("GetDisplayNames".into(), "https://example.invalid/cap".into());
+        app.on_net(
+            NetEvent::Capabilities {
+                handle: app.world.region,
+                caps: Arc::new(caps),
+            },
+            now,
+        );
+        app.tick(now);
+        assert!(
+            app.out
+                .iter()
+                .any(|c| { matches!(c, NetCommand::RequestDisplayNames(ids) if ids.contains(&app.agent()) && ids.contains(&ney)) })
+        );
+
+        app.on_net(
+            NetEvent::DisplayNames {
+                names: vec![
+                    aurora_net::AvatarNameData {
+                        id: app.agent(),
+                        username: "cody.woodhen".into(),
+                        display_name: "Carter Cole".into(),
+                        legacy_first: "Cody".into(),
+                        legacy_last: "Woodhen".into(),
+                        is_default: false,
+                        next_update: 0.0,
+                    },
+                    aurora_net::AvatarNameData {
+                        id: ney,
+                        username: "fae.charm".into(),
+                        display_name: "иєу кσяνíη иєρєnthє".into(),
+                        legacy_first: "Fae".into(),
+                        legacy_last: "Charm".into(),
+                        is_default: false,
+                        next_update: 0.0,
+                    },
+                ],
+                bad_ids: Vec::new(),
+                max_age: Some(3600),
+            },
+            now,
+        );
+
+        // Status / chat uses Display Name (username); lists keep clean Legacy Name.
+        assert_eq!(app.world.chat_name(app.agent()), "Carter Cole (cody.woodhen)");
+        assert_eq!(app.world.list_name(ney), "Fae Charm");
+        assert_eq!(
+            app.world.buffers[0].lines.back().expect("line").who,
+            "иєу кσяνíη иєρєnthє (fae.charm)"
+        );
+        // Mention matching now knows "Carter" too, and /im matches display, legacy, or username.
+        assert!(world::mentions("hey Carter!", &app.my_names));
+        app.friends.form(ney);
+        assert_eq!(app.find_person("иєу"), Some(ney));
+        assert_eq!(app.find_person("fae.charm"), Some(ney));
+        assert_eq!(app.find_person("Fae Charm"), Some(ney));
     }
 }

@@ -3,7 +3,14 @@ tui-insert = 入力
 tui-normal = ノーマル
 tui-on = オン
 tui-off = オフ
-tui-composer = { $bytes }Ｂ -> { $parts }分割
+tui-buffers = 会話
+tui-action-open = 開く
+tui-action-im = ＩＭ
+tui-action-offer = ＴＰを送る
+tui-action-request = ＴＰを依頼
+tui-action-send = 送信
+tui-yes = はい
+tui-no = いいえ
 tui-arguments = { $error }。--help を参照してください。
 tui-terminal-required = 対話型の端末が必要です。対話なしのオプションは --help を参照してください。
 tui-offline-preview = オフラインのプレビューです。グリッドには接続しておらず、入力した内容は送信されません。
@@ -41,6 +48,10 @@ tui-keys =
       n/N 次／前の立ちポーズ    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
       o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
     Ctrl+C を２回：ログアウトして終了
+    マウス
+      会話やタブをクリックして切替、行をクリックして選択、ダブルクリックして開く
+      ホイールでスクロール、入力欄をクリックして編集、送信ボタンで送信
+      入力欄の上の会話名をクリックすると会話を選べます
 tui-help-title = キー
 tui-close-hint = Esc で閉じる
 tui-quit-confirm = もう一度 Ctrl+C を押すとログアウトして終了します。
