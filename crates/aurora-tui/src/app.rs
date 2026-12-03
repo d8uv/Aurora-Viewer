@@ -71,7 +71,6 @@ pub enum Focus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Radar,
-    Inspect,
     Friends,
     /// Places to sit, people to stand in front of, and the AO sets.
     Go,
@@ -120,6 +119,7 @@ pub enum Overlay {
     Dialog { id: u64, text: String },
     Palette { query: String, selected: usize, filter: Filter },
     Notecard { title: String, text: String, scroll: usize },
+    Inspect { scroll: usize },
     Help,
 }
 
@@ -273,6 +273,7 @@ pub struct App {
     props_at: Option<Instant>,
     pub last_channel: i32,
     pub out: Vec<NetCommand>,
+    pub open_urls: Vec<String>,
     paced: VecDeque<(Instant, NetCommand)>,
     pub bell: bool,
     pub dirty: bool,
@@ -335,6 +336,7 @@ impl App {
             props_at: None,
             last_channel: 0,
             out: Vec::new(),
+            open_urls: Vec::new(),
             paced: VecDeque::new(),
             bell: false,
             dirty: true,
@@ -380,6 +382,10 @@ impl App {
     fn system(&mut self, text: impl Into<String>) {
         self.world.system(text, self.current);
         self.dirty = true;
+    }
+
+    pub fn url_open_failed(&mut self, url: &str, reason: &str) {
+        self.system(tr!("tui-url-open-failed", url = url, reason = reason));
     }
 
     fn push_line(&mut self, buffer: usize, line: Line) {
@@ -932,6 +938,13 @@ impl App {
                 };
                 let title = tr!("tui-dialog-from", object = object_name, owner = owner_name);
                 self.prompt(title, message, kind, self.config.bell.dialog, now);
+            }
+            NetEvent::LoadUrl {
+                object_name, message, url, ..
+            } => {
+                let title = tr!("extra-offers-a-link", object_name = object_name);
+                let body = format!("{message}\n{url}");
+                self.prompt(title, body, Kind::Url { url }, self.config.bell.dialog, now);
             }
             NetEvent::ScriptQuestion {
                 task_id,
@@ -1778,7 +1791,7 @@ impl App {
         match &mut self.overlay {
             Overlay::Dialog { text: t, .. } => t.push_str(text),
             Overlay::Palette { query, .. } => query.push_str(text.lines().next().unwrap_or("")),
-            _ if self.mode == Mode::Insert => {
+            Overlay::None if self.mode == Mode::Insert => {
                 let text = text.replace("\r\n", "\n");
                 self.input.insert_str(self.cursor, &text);
                 self.cursor += text.len();
@@ -1817,17 +1830,32 @@ impl App {
         match self.overlay {
             Overlay::Dialog { .. } => return self.dialog_key(key, now),
             Overlay::Palette { .. } => return self.palette_key(key, now),
-            Overlay::Notecard { .. } => {
-                if let Overlay::Notecard { scroll, .. } = &mut self.overlay {
-                    match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
-                        KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                        KeyCode::PageDown | KeyCode::Char(' ') => *scroll += PAGE,
-                        KeyCode::PageUp => *scroll = scroll.saturating_sub(PAGE),
-                        KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
-                        _ => {}
+            Overlay::Inspect { .. } => {
+                let id = self.inspect.unwrap_or(self.agent());
+                match key.code {
+                    KeyCode::Char('m') => {
+                        self.overlay = Overlay::None;
+                        self.open_im(id);
+                        return true;
                     }
+                    KeyCode::Char('t') => {
+                        self.offer_teleport(id, "");
+                        return true;
+                    }
+                    KeyCode::Char('T') => {
+                        self.overlay = Overlay::None;
+                        self.open_im(id);
+                        self.input = "/tprequest ".into();
+                        self.cursor = self.input.len();
+                        return true;
+                    }
+                    _ => {}
                 }
+                self.scroll_overlay(key.code);
+                return true;
+            }
+            Overlay::Notecard { .. } => {
+                self.scroll_overlay(key.code);
                 return true;
             }
             Overlay::Help => {
@@ -1850,6 +1878,19 @@ impl App {
         match self.mode {
             Mode::Insert => self.insert_key(key, now),
             Mode::Normal => (self.focus == Focus::Sidebar && self.sidebar && self.sidebar_key(key, now)) || self.normal_key(key, now),
+        }
+    }
+
+    fn scroll_overlay(&mut self, key: KeyCode) {
+        if let Overlay::Notecard { scroll, .. } | Overlay::Inspect { scroll } = &mut self.overlay {
+            match key {
+                KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => *scroll += PAGE,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(PAGE),
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                _ => {}
+            }
         }
     }
 
@@ -2012,13 +2053,8 @@ impl App {
             KeyCode::Char('a') => self.toggle_tab(Tab::Go),
             KeyCode::Char('f') => self.toggle_tab(Tab::Friends),
             KeyCode::Char('p') => {
-                if self.tab != Tab::Inspect
-                    && let Some(id) = self.im_target()
-                {
-                    self.inspect = Some(id);
-                    self.world.ask_name(id);
-                }
-                self.toggle_tab(Tab::Inspect);
+                let id = self.im_target().or(self.inspect).unwrap_or(self.agent());
+                self.open_inspect(id);
             }
             KeyCode::Char('s') => {
                 self.sidebar = !self.sidebar;
@@ -2079,7 +2115,6 @@ impl App {
     pub fn rows(&self) -> Vec<Row> {
         match self.tab {
             Tab::Radar => self.world.radar().into_iter().map(|n| Row::Avatar(n.id)).collect(),
-            Tab::Inspect => Vec::new(),
             Tab::Friends => self
                 .friends
                 .sorted(|id| self.world.list_name(id))
@@ -2107,9 +2142,8 @@ impl App {
         let rows = self.rows();
         let row = self.picked(&rows);
         let at = row.and_then(|r| rows.iter().position(|x| *x == r)).unwrap_or(0);
-        let person = match (self.tab, row) {
-            (Tab::Inspect, _) => self.inspect,
-            (_, Some(Row::Avatar(id) | Row::Friend(id) | Row::Person(id))) => Some(id),
+        let person = match row {
+            Some(Row::Avatar(id) | Row::Friend(id) | Row::Person(id)) => Some(id),
             _ => None,
         };
         match key.code {
@@ -2120,7 +2154,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.pick = rows.first().copied(),
             KeyCode::Char('G') | KeyCode::End => self.pick = rows.last().copied(),
             KeyCode::Char('h') | KeyCode::Char('l') => {
-                let order = [Tab::Radar, Tab::Inspect, Tab::Friends, Tab::Go];
+                let order = [Tab::Radar, Tab::Friends, Tab::Go];
                 let n = order.len();
                 let i = order.iter().position(|t| *t == self.tab).unwrap_or(0);
                 self.tab = order[if key.code == KeyCode::Char('l') {
@@ -2132,11 +2166,7 @@ impl App {
             }
             KeyCode::Esc => self.focus = Focus::Chat,
             KeyCode::Enter => match row {
-                Some(Row::Avatar(id)) => {
-                    self.inspect = Some(id);
-                    self.world.ask_name(id);
-                    self.tab = Tab::Inspect;
-                }
+                Some(Row::Avatar(id)) => self.open_inspect(id),
                 Some(Row::Friend(id)) => self.open_im(id),
                 Some(Row::Sit(id)) => self.sit(id),
                 Some(Row::Person(id)) => self.teleport_in_front(id),
@@ -2146,11 +2176,9 @@ impl App {
                 }
                 None => {}
             },
-            KeyCode::Char('p') if self.tab != Tab::Inspect && person.is_some() => {
+            KeyCode::Char('p') if person.is_some() => {
                 if let Some(id) = person {
-                    self.inspect = Some(id);
-                    self.world.ask_name(id);
-                    self.tab = Tab::Inspect;
+                    self.open_inspect(id);
                 }
             }
             KeyCode::Char('m') if person.is_some() => {
@@ -2173,6 +2201,12 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn open_inspect(&mut self, id: Uuid) {
+        self.inspect = Some(id);
+        self.world.ask_name(id);
+        self.overlay = Overlay::Inspect { scroll: 0 };
     }
 
     /// Their IM buffer, ready to type in.
@@ -2203,9 +2237,21 @@ impl App {
     }
 
     fn answer(&mut self, id: u64, answer: Answer) {
+        if let Some(prompt) = self.dialogs.items.iter().find(|p| p.id == id)
+            && let Kind::Url { url } = &prompt.kind
+            && answer == Answer::Yes
+            && (!(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control))
+        {
+            self.system(tr!("tui-url-invalid"));
+            return;
+        }
         let Some(prompt) = self.dialogs.take(id) else { return };
         if matches!(prompt.kind, Kind::Lure { .. }) && answer == Answer::Yes && !self.rlva.can_accept_lure() {
             self.system(tr!("tui-rlva-blocked"));
+        } else if let Kind::Url { url } = &prompt.kind {
+            if answer == Answer::Yes {
+                self.open_urls.push(url.clone());
+            }
         } else {
             let folder = match prompt.kind {
                 Kind::Offer { asset_type, .. } => self.inv.find_typed(asset_type as i32).unwrap_or(self.inv.root),
@@ -2314,6 +2360,89 @@ fn next_boundary(s: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_inspect_popup_preserves_sidebar_and_opens_im() {
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let friend = Uuid::from_u128(77);
+        app.friends.form(friend);
+        app.tab = Tab::Friends;
+        app.pick = Some(Row::Friend(friend));
+        app.mode = Mode::Normal;
+        app.focus = Focus::Sidebar;
+        app.sidebar = true;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.on_key(key(KeyCode::Char('p')), now);
+        assert_eq!(app.overlay, Overlay::Inspect { scroll: 0 });
+        assert_eq!(app.inspect, Some(friend));
+        app.on_key(key(KeyCode::PageDown), now);
+        assert_eq!(app.overlay, Overlay::Inspect { scroll: PAGE });
+        app.on_paste("not composer input", now);
+        assert!(app.input.is_empty());
+        app.on_key(key(KeyCode::Esc), now);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.tab, Tab::Friends);
+        assert_eq!(app.pick, Some(Row::Friend(friend)));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.on_key(key(KeyCode::Char('l')), now);
+        assert_eq!(app.tab, Tab::Go);
+        app.on_key(key(KeyCode::Char('l')), now);
+        assert_eq!(app.tab, Tab::Radar);
+        app.on_key(key(KeyCode::Char('l')), now);
+        assert_eq!(app.tab, Tab::Friends);
+        app.on_key(key(KeyCode::Char('p')), now);
+        app.on_key(key(KeyCode::Char('m')), now);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.world.buffers[app.current].kind, BufferKind::Im(friend));
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn tui_load_url_waits_for_confirmation_and_rejects_unsafe_schemes() {
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        app.input = "draft".into();
+        let event = |url: &str| NetEvent::LoadUrl {
+            object_name: "Test object".into(),
+            object_id: Uuid::from_u128(10),
+            owner_id: Uuid::from_u128(11),
+            owner_is_group: false,
+            message: "Visit this page".into(),
+            url: url.into(),
+        };
+        app.on_net(event("https://example.invalid/page"), now);
+        assert_eq!(app.overlay, Overlay::None);
+        let prompt = app.dialogs.items.front().expect("queued link");
+        assert!(prompt.title.contains("Test object"));
+        assert_eq!(prompt.body, "Visit this page\nhttps://example.invalid/page");
+        let id = prompt.id;
+        app.open_dialog(None);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        assert_eq!(app.dialogs.len(), 1);
+        assert!(app.open_urls.is_empty());
+        app.open_dialog(None);
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), now);
+        assert!(app.dialogs.is_empty());
+        assert!(app.open_urls.is_empty());
+
+        app.on_net(event("https://example.invalid/page"), now);
+        app.open_dialog(None);
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), now);
+        assert_eq!(app.open_urls, ["https://example.invalid/page"]);
+        assert!(app.dialogs.is_empty());
+        assert_ne!(id, 0);
+
+        app.open_urls.clear();
+        for unsafe_url in ["file:///etc/passwd", "https://example.invalid/\nother"] {
+            app.on_net(event(unsafe_url), now);
+            app.open_dialog(None);
+            app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), now);
+            assert!(app.open_urls.is_empty());
+            assert_eq!(app.dialogs.len(), 1);
+            app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), now);
+        }
+    }
 
     #[test]
     fn tui_plan_local_prefixes() {

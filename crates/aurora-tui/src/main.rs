@@ -8,7 +8,7 @@ use aurora_tui::{
     profile::Profile,
     ui,
 };
-use crossbeam_channel::{after, never, select, unbounded};
+use crossbeam_channel::{Sender, after, never, select, unbounded};
 use crossterm::{
     event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind},
     execute,
@@ -122,7 +122,7 @@ fn run() -> io::Result<()> {
     }
 }
 
-fn flush(app: &mut App, net: Option<&NetClient>) {
+fn flush(app: &mut App, net: Option<&NetClient>, url_results: &Sender<(String, String)>) {
     let commands = std::mem::take(&mut app.out);
     if let Some(net) = net {
         for command in commands {
@@ -130,10 +130,32 @@ fn flush(app: &mut App, net: Option<&NetClient>) {
         }
         net.set_controls(app.controls());
     }
+    for url in std::mem::take(&mut app.open_urls) {
+        let results = url_results.clone();
+        let thread_url = url.clone();
+        if let Err(error) = std::thread::Builder::new().name("tui-open-url".into()).spawn(move || {
+            let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let result = std::process::Command::new(program)
+                .arg(&thread_url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let error = match result {
+                Ok(status) if status.success() => return,
+                Ok(status) => status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            let _ = results.send((thread_url, error));
+        }) {
+            app.url_open_failed(&url, &error.to_string());
+        }
+    }
 }
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Option<&NetClient>) -> io::Result<()> {
     let (input_tx, input_rx) = unbounded();
+    let (url_tx, url_rx) = unbounded();
     // crossterm's read blocks: the thread sleeps until a key, a paste or a
     // resize, and the main loop wakes only for those, the network or a timer.
     std::thread::Builder::new().name("tui-input".into()).spawn(move || {
@@ -146,9 +168,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
     let events = net.map_or_else(never, |n| n.events.clone());
     let mut last_draw = Instant::now() - MIN_FRAME;
     let mut next_tick = Instant::now() + TICK;
+    let mut last_clock = aurora_tui::world::clock();
     let mut mouse = ui::MouseMap::default();
     app.dirty = true;
-    flush(app, net);
+    flush(app, net, &url_tx);
     while !app.quit {
         let now = Instant::now();
         if app.dirty && now >= last_draw + MIN_FRAME {
@@ -193,12 +216,22 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
                 Ok(_) => {}
                 Err(_) => app.quit = true,
             },
+            recv(url_rx) -> result => {
+                if let Ok((url, reason)) = result {
+                    app.url_open_failed(&url, &reason);
+                }
+            },
             recv(after(wait)) -> _ => {}
         }
         let now = Instant::now();
         app.tick(now);
         if now >= next_tick {
             next_tick = now + TICK;
+            let clock = aurora_tui::world::clock();
+            if clock != last_clock {
+                last_clock = clock;
+                app.dirty = true;
+            }
             if let Some(net) = net {
                 let ping = net.stats.snapshot().ping_ms;
                 if ping != app.ping {
@@ -207,7 +240,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
                 }
             }
         }
-        flush(app, net);
+        flush(app, net, &url_tx);
     }
     Ok(())
 }

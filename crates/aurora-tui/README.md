@@ -50,7 +50,7 @@ configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
 
 - `i` or `Enter` INSERT · `1`–`9` buffer · `[` `]` previous/next · `Tab` next unread
 - `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
-- `r` radar · `p` inspect · `f` friends · `a` go · `s` show/hide the sidebar
+- `r` radar · `p` inspect popup · `f` friends · `a` go · `s` show/hide the sidebar
 - In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
   row, `p` inspect, `m` IM, `t` offer teleport, `T` request a teleport
 - `n`/`N` next/previous stand · `A` AO on/off · `S` AO sits on/off
@@ -69,9 +69,11 @@ on the selected line for screen readers.
 - **Radar**: nearby avatars by range, using their account's legacy name by
   default ("Fae Charm, 12 m north-east, 3 m up, sitting, typing") so lists stay
   compact, uniform and readable. `Enter` opens Inspect.
-- **Inspect**: all three levels of Second Life identity — display name,
+- **Inspect popup** (`p`, or `Enter` on a radar row): all three levels of Second Life identity — display name,
   legacy name + username, and avatar UUID — plus place, friend state and the
-  hover text of their attachments (titlers).
+  hover text of their attachments (titlers). Scroll with `j`/`k` or the mouse
+  wheel; `Esc` returns to the same sidebar tab and selection. IM and teleport
+  actions remain available in the popup.
 - **Friends**: online first, then alphabetically by account name. `Enter` opens
   an IM, `p` inspects, `T` opens an IM ready to send `/tprequest`, `t` offers
   a teleport. Chat transcripts, IM headers and the status bar show the
@@ -103,12 +105,17 @@ Posts longer than 1023 UTF-8 bytes are split transparently on sentence or
 word boundaries (never inside a character), with `...` continuation markers
 and a 375 ms pause between parts. An emote keeps its `/me` on every part.
 There is no byte or split counter in the composer.
+Chat and system-message timestamps use SLT (`America/Los_Angeles`), including
+Pacific daylight-saving transitions, regardless of the host's time zone.
 
-Script dialogs, text boxes, permission requests, inventory offers and
+Script dialogs, text boxes, link requests, permission requests, inventory offers and
 teleport lures are queued. They never take the keyboard while the composer
 holds text: the status bar shows `Dlg: N`, and `d` opens the oldest. In a
 dialog, `1`–`9`, `0`, `a`, `b` pick buttons laid out as Second Life does
 (three columns, bottom to top); `Esc` puts it back in the queue.
+Link requests show the message and URL; `y` or **Open link** opens an
+HTTP(S) URL with the local system's `xdg-open` (which requires a configured
+browser), and `n` declines. Opening never happens without your confirmation.
 
 ## Configuration
 

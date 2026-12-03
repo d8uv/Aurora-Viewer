@@ -12,7 +12,7 @@
 // See NOTICE.md.
 
 //! The queue of things waiting on an answer: script menus (llDialog),
-//! text boxes (llTextBox), permission questions, inventory offers, teleport
+//! text boxes (llTextBox), links (llLoadURL), permission questions, inventory offers, teleport
 //! lures and group invitations. The answers are the same messages as the
 //! desktop viewer's `world/notifications.rs`.
 
@@ -66,6 +66,10 @@ pub enum Kind {
         sender: SocketAddr,
         object: Uuid,
         channel: i32,
+    },
+    /// process_load_url / callback_load_url: open only on confirmation.
+    Url {
+        url: String,
     },
     Question {
         task: Uuid,

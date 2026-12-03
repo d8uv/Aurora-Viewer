@@ -96,6 +96,10 @@ tui-region-restart = The region restarts in { $seconds ->
    *[other] { $seconds } seconds
     }.
 tui-dialog-from = { $object } (owned by { $owner })
+tui-url-open = Open link
+tui-url-hint = y opens link, n declines, x ignores, Esc keeps it for later
+tui-url-invalid = Only HTTP and HTTPS links without control characters can be opened.
+tui-url-open-failed = Could not open { $url }: { $reason }
 tui-question = A script asks to: { $permissions }
 tui-notecard-failed = The notecard { $name } could not be read.
 tui-notecard-hint = j/k PageUp/PageDown scroll, Esc closes
@@ -128,6 +132,7 @@ tui-textbox-hint = Enter sends, Esc keeps it for later
 tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
 tui-tab-radar = Radar
 tui-tab-inspect = Inspect
+tui-inspect-hint = j/k scroll, m IM, t offer TP, T request TP, Esc closes
 tui-band-whisper = Whisper (10 m)
 tui-band-say = Say (20 m)
 tui-band-shout = Shout (100 m)
@@ -148,6 +153,8 @@ tui-ao-set-active = { $name } (active)
 tui-flag-sitting = sitting
 tui-flag-typing = typing
 tui-friends-empty = No friends yet.
+tui-friends-online = Online ({ $count })
+tui-friends-offline = Offline ({ $count })
 tui-friend-state-online = online
 tui-friend-state-offline = offline
 tui-friend-online = { $name } is online.

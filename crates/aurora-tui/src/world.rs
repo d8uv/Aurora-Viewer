@@ -329,23 +329,13 @@ impl Buffer {
     }
 }
 
-/// HH:MM, local time.
+/// HH:MM in SLT (America/Los_Angeles), independent of the host's zone.
 pub fn clock() -> String {
-    #[cfg(unix)]
-    {
-        // SAFETY: time and localtime_r only write the given struct.
-        unsafe {
-            let t = libc::time(std::ptr::null_mut());
-            let mut tm: libc::tm = std::mem::zeroed();
-            if !libc::localtime_r(&t, &mut tm).is_null() {
-                return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
-            }
-        }
-    }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format!("{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60)
+    clock_at(std::time::SystemTime::now().into())
+}
+
+fn clock_at(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.with_timezone(&chrono_tz::America::Los_Angeles).format("%H:%M").to_string()
 }
 
 /// The fields of an ObjectUpdate the sidekick keeps.
@@ -1167,6 +1157,21 @@ pub fn describe(offset: Vec3) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_clock_uses_slt_across_daylight_saving_transitions() {
+        for (utc, expected) in [
+            ("2026-01-02T03:04:00Z", "19:04"),
+            ("2026-07-02T03:04:00Z", "20:04"),
+            ("2026-03-08T09:59:59Z", "01:59"),
+            ("2026-03-08T10:00:00Z", "03:00"),
+            ("2026-11-01T08:59:59Z", "01:59"),
+            ("2026-11-01T09:00:00Z", "01:00"),
+        ] {
+            let time = chrono::DateTime::parse_from_rfc3339(utc).expect("test timestamp");
+            assert_eq!(clock_at(time.to_utc()), expected, "{utc}");
+        }
+    }
 
     fn seen(local: u32, id: u128, parent: u32, avatar: bool, pos: Vec3, text: &str, name: Option<&str>) -> Seen {
         Seen {

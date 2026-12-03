@@ -12,14 +12,52 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
 };
 use std::time::{Duration, Instant};
 
 const RAIL_MIN_WIDTH: u16 = 100;
-const RAIL_WIDTH: u16 = 26;
-const SIDEBAR_WIDTH: u16 = 46;
+const RAIL_WIDTH: u16 = 24;
+const RAIL_WIDE_MIN_WIDTH: u16 = 130;
+const RAIL_WIDE_WIDTH: u16 = 28;
+const SIDEBAR_WIDTH: u16 = 36;
 const COMPOSER_ROWS: usize = 2;
+
+// Aurora Viewer dark palette (docs/BRANDING.md). Main content panes keep
+// Color::Reset backgrounds so translucent terminals (like Zellij) stay
+// transparent while chrome bars, highlights and modals use crisp surfaces.
+const BAR: Color = Color::Rgb(27, 30, 38);
+const PANEL: Color = Color::Rgb(33, 37, 47);
+const FIELD: Color = Color::Rgb(22, 25, 33);
+const RAISED: Color = Color::Rgb(48, 53, 68);
+const MENTION_BG: Color = Color::Rgb(49, 36, 74);
+const BORDER: Color = Color::Rgb(62, 68, 86);
+const VIOLET: Color = Color::Rgb(139, 92, 246);
+const VIOLET_LIGHT: Color = Color::Rgb(167, 139, 250);
+const VIOLET_PALE: Color = Color::Rgb(196, 181, 253);
+const INDIGO_LIGHT: Color = Color::Rgb(129, 140, 248);
+const TEAL: Color = Color::Rgb(94, 234, 212);
+const INK: Color = Color::Rgb(232, 237, 251);
+const MUTED: Color = Color::Rgb(154, 166, 198);
+const MUTED_DIM: Color = Color::Rgb(111, 123, 160);
+const ON_ACCENT: Color = Color::Rgb(255, 255, 255);
+const ON_BRIGHT: Color = Color::Rgb(15, 23, 42);
+const SUCCESS: Color = Color::Rgb(74, 222, 128);
+const WARN: Color = Color::Rgb(251, 146, 60);
+const DANGER: Color = Color::Rgb(248, 113, 113);
+const AMBER: Color = Color::Rgb(252, 211, 77);
+const ROSE: Color = Color::Rgb(244, 114, 182);
+
+const NICK_PALETTE: [Color; 8] = [
+    VIOLET_LIGHT,
+    Color::Rgb(125, 211, 252), // sky
+    Color::Rgb(134, 239, 172), // mint
+    Color::Rgb(253, 186, 116), // peach
+    ROSE,
+    AMBER,
+    INDIGO_LIGHT,
+    Color::Rgb(192, 132, 252), // orchid
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
@@ -78,7 +116,7 @@ impl MouseMap {
                 app.note_activity(now);
                 let up = event.kind == MouseEventKind::ScrollUp;
                 let code = match (&app.overlay, target) {
-                    (Overlay::Palette { .. } | Overlay::Notecard { .. }, _) => {
+                    (Overlay::Palette { .. } | Overlay::Notecard { .. } | Overlay::Inspect { .. }, _) => {
                         if up {
                             KeyCode::Up
                         } else {
@@ -187,15 +225,104 @@ impl MouseMap {
 }
 
 fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
-}
-
-fn accent() -> Style {
-    Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+    Style::new().fg(MUTED_DIM)
 }
 
 fn on_off(on: bool) -> &'static str {
     if on { tr!("tui-on") } else { tr!("tui-off") }
+}
+
+fn hash_bytes(bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h as usize
+}
+
+fn nick_color(line: &ChatLine) -> Color {
+    match line.kind {
+        LineKind::Own => TEAL,
+        LineKind::Object => SUCCESS,
+        LineKind::OwnerSay => WARN,
+        LineKind::System => MUTED,
+        LineKind::Say | LineKind::Emote => {
+            let h = match line.speaker {
+                Some((id, _)) => hash_bytes(id.as_bytes()),
+                None => hash_bytes(line.who.as_bytes()),
+            };
+            NICK_PALETTE[h % NICK_PALETTE.len()]
+        }
+    }
+}
+
+/// Splits "Display Name (username) whispers" into ("Display Name", " (username)", " whispers")
+/// so the parenthesized account suffix can be styled more softly than the display name.
+fn split_speaker_name(who: &str) -> (&str, &str, &str) {
+    if let Some(open) = who.rfind(" (") {
+        let rest = &who[open + 2..];
+        if let Some(close) = rest.find(')') {
+            let inner = &rest[..close];
+            if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+                let end = open + 2 + close + 1;
+                return (&who[..open], &who[open..end], &who[end..]);
+            }
+        }
+    }
+    (who, "", "")
+}
+
+/// Truncates `text` to fit within `max_width` terminal columns, appending `…`.
+fn truncate_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let mut buf = [0; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if width + cw >= max_width {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn buffer_sigil(kind: BufferKind) -> (&'static str, Color) {
+    match kind {
+        BufferKind::Local => ("#", TEAL),
+        BufferKind::System => ("·", MUTED_DIM),
+        BufferKind::Session(_) => ("#", VIOLET_LIGHT),
+        BufferKind::Im(_) => ("@", INDIGO_LIGHT),
+    }
+}
+
+fn inset_horizontal(area: Rect, pad: u16) -> Rect {
+    if area.width <= pad.saturating_mul(2) {
+        return area;
+    }
+    Rect::new(area.x + pad, area.y, area.width - pad * 2, area.height)
+}
+
+fn draw_rule(frame: &mut Frame, area: Rect, color: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(area.width))).style(Style::new().fg(color)),
+        area,
+    );
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -213,17 +340,16 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         mouse.query.clone_from(query);
     }
     let area = frame.area();
-    let [status, body, typing, composer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(3),
-    ])
-    .areas(area);
-    draw_status(frame, app, status);
+    let [status, body, composer] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(3)]).areas(area);
+    draw_status(frame, app, status, mouse);
     let mut center = body;
     if area.width >= RAIL_MIN_WIDTH {
-        let [rail, rest] = Layout::horizontal([Constraint::Length(RAIL_WIDTH), Constraint::Min(10)]).areas(center);
+        let rail_w = if area.width >= RAIL_WIDE_MIN_WIDTH {
+            RAIL_WIDE_WIDTH
+        } else {
+            RAIL_WIDTH
+        };
+        let [rail, rest] = Layout::horizontal([Constraint::Length(rail_w), Constraint::Min(10)]).areas(center);
         draw_rail(frame, app, rail, mouse);
         center = rest;
     }
@@ -233,8 +359,9 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         draw_sidebar(frame, app, side, mouse);
         center = chat;
     }
-    draw_transcript(frame, app, center);
-    mouse.add(center, Target::Transcript);
+    let [transcript, typing] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(center);
+    draw_transcript(frame, app, transcript);
+    mouse.add(transcript, Target::Transcript);
     draw_typing(frame, app, typing);
     mouse.add(composer, Target::Composer);
     draw_composer(frame, app, composer, mouse);
@@ -253,6 +380,7 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
             let lines: Vec<Line> = text.lines().map(|l| Line::raw(l.to_owned())).collect();
             draw_text_overlay(frame, title, lines, *scroll, tr!("tui-notecard-hint"), mouse);
         }
+        Overlay::Inspect { scroll } => draw_inspect(frame, app, *scroll, mouse),
         Overlay::Help => {
             let lines: Vec<Line> = tr!("tui-keys").lines().map(|l| Line::raw(l.to_owned())).collect();
             draw_text_overlay(frame, tr!("tui-help-title"), lines, 0, tr!("tui-close-hint"), mouse);
@@ -260,132 +388,338 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
     }
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bar_style = Style::new().bg(BAR).fg(INK);
+    frame.render_widget(Block::new().style(bar_style), area);
+
     let w = &app.world;
     let p = w.self_position();
-    let mut spans = vec![
-        Span::styled(w.chat_name(app.agent()), Style::new().add_modifier(Modifier::BOLD)),
-        Span::raw(" "),
-        Span::raw(format!("{} ({:.0},{:.0},{:.0})", w.region_name, p.x, p.y, p.z)),
+    let me = w.chat_name(app.agent());
+    let (display, user_paren, tail) = split_speaker_name(&me);
+
+    let mut left = vec![
+        Span::styled(" ◈ ", Style::new().fg(VIOLET_LIGHT).bg(BAR)),
+        Span::styled(display.to_owned(), Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD)),
     ];
-    let mut tag = |text: String, style: Style| {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(format!("[{text}]"), style));
-    };
+    if !user_paren.is_empty() {
+        left.push(Span::styled(user_paren.to_owned(), Style::new().fg(MUTED).bg(BAR)));
+    }
+    if !tail.is_empty() {
+        left.push(Span::styled(tail.to_owned(), Style::new().fg(MUTED).bg(BAR)));
+    }
+    left.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
+    if !w.region_name.is_empty() {
+        left.push(Span::styled(w.region_name.clone(), Style::new().fg(VIOLET_PALE).bg(BAR)));
+        left.push(Span::styled(" ", Style::new().bg(BAR)));
+    }
+    left.push(Span::styled(
+        format!("({:.0}, {:.0}, {:.0})", p.x, p.y, p.z),
+        Style::new().fg(MUTED).bg(BAR),
+    ));
+
     if let Some((set, anim)) = app.ao.status().filter(|_| app.ao.enabled) {
-        tag(tr!("tui-status-ao", set = set, anim = anim), Style::new().fg(Color::Cyan));
+        left.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
+        left.push(Span::styled(
+            tr!("tui-status-ao", set = set, anim = anim),
+            Style::new().fg(TEAL).bg(BAR),
+        ));
     }
     if app.rlva.active() {
-        tag(format!("RLVa {}", app.rlva.count()), Style::new().fg(Color::Yellow));
+        left.push(Span::styled("  ", Style::new().bg(BAR)));
+        left.push(Span::styled(
+            format!(" RLVa {} ", app.rlva.count()),
+            Style::new().fg(ON_BRIGHT).bg(WARN).add_modifier(Modifier::BOLD),
+        ));
     }
     if app.afk {
-        tag(tr!("tui-status-afk").to_owned(), Style::new().fg(Color::Yellow));
+        left.push(Span::styled("  ", Style::new().bg(BAR)));
+        left.push(Span::styled(
+            format!(" {} ", tr!("tui-status-afk")),
+            Style::new().fg(ON_BRIGHT).bg(AMBER).add_modifier(Modifier::BOLD),
+        ));
     }
-    if !app.dialogs.is_empty() {
-        tag(tr!("tui-status-dialogs", count = app.dialogs.len() as i64), accent());
-    }
-    if app.offline {
-        tag(
-            tr!("tui-status-offline").to_owned(),
-            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        );
-    } else {
-        tag(format!("{}ms", app.ping), dim());
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::new().bg(Color::DarkGray).fg(Color::White)),
-        area,
-    );
-}
 
-fn buffer_marker(b: &crate::world::Buffer) -> char {
-    if b.mention {
-        '!'
-    } else if b.unread {
-        '*'
+    let mut dialog_rect = None;
+    if !app.dialogs.is_empty() {
+        left.push(Span::styled("  ", Style::new().bg(BAR)));
+        let x = area.x.saturating_add(Line::from(left.clone()).width() as u16);
+        let badge = format!(" {} ", tr!("tui-status-dialogs", count = app.dialogs.len() as i64));
+        let w = Span::raw(&badge).width() as u16;
+        left.push(Span::styled(
+            badge,
+            Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+        ));
+        if x < area.right() {
+            dialog_rect = Some(Rect::new(x, area.y, w.min(area.right() - x), 1));
+        }
+    }
+
+    let mut right = vec![
+        Span::styled(" ", Style::new().bg(BAR)),
+        Span::styled(crate::world::clock(), Style::new().fg(INK).bg(BAR)),
+        Span::styled(" SLT", Style::new().fg(MUTED_DIM).bg(BAR)),
+        Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)),
+    ];
+    if app.offline {
+        right.push(Span::styled(
+            format!("● {} ", tr!("tui-status-offline")),
+            Style::new().fg(DANGER).bg(BAR).add_modifier(Modifier::BOLD),
+        ));
     } else {
-        ' '
+        let dot = if app.ping < 150 {
+            SUCCESS
+        } else if app.ping < 300 {
+            AMBER
+        } else {
+            WARN
+        };
+        right.push(Span::styled("● ", Style::new().fg(dot).bg(BAR)));
+        right.push(Span::styled(format!("{}ms ", app.ping), Style::new().fg(MUTED).bg(BAR)));
+    }
+    let right_line = Line::from(right);
+    let right_w = right_line.width() as u16;
+
+    if area.width > right_w.saturating_add(16) {
+        let left_area = Rect::new(area.x, area.y, area.width - right_w, 1);
+        let right_area = Rect::new(area.right() - right_w, area.y, right_w, 1);
+        frame.render_widget(Paragraph::new(Line::from(left)).style(bar_style), left_area);
+        frame.render_widget(Paragraph::new(right_line).style(bar_style), right_area);
+        if let Some(rect) = dialog_rect {
+            let clipped = rect.intersection(left_area);
+            if clipped.width > 0 {
+                mouse.add(clipped, Target::Key(KeyCode::Char('d')));
+            }
+        }
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(left)).style(bar_style), area);
+        if let Some(rect) = dialog_rect {
+            mouse.add(rect, Target::Key(KeyCode::Char('d')));
+        }
     }
 }
 
 fn draw_rail(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
+    let block = Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let [head, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+
+    let unread_count = app.world.buffers.iter().filter(|b| b.unread || b.mention).count();
+    let mut head_spans = vec![Span::styled(
+        format!(" {} ", tr!("tui-buffers")),
+        Style::new().fg(VIOLET_LIGHT).add_modifier(Modifier::BOLD),
+    )];
+    if unread_count > 0 {
+        head_spans.push(Span::styled(
+            format!("{unread_count} "),
+            Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let used = Line::from(head_spans.clone()).width();
+    let fill = usize::from(head.width).saturating_sub(used);
+    if fill > 0 {
+        head_spans.push(Span::styled("─".repeat(fill), Style::new().fg(BORDER)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(head_spans)), head);
+
+    if list.height == 0 {
+        return;
+    }
+    let width = usize::from(list.width);
+    let top = (app.current + 1).saturating_sub(usize::from(list.height));
     let lines: Vec<Line> = app
         .world
         .buffers
         .iter()
         .enumerate()
+        .skip(top)
+        .take(usize::from(list.height))
         .map(|(i, b)| {
+            let active = i == app.current;
+            let bg = if active { RAISED } else { Color::Reset };
             let number = if i < 9 { char::from(b'1' + i as u8) } else { ' ' };
-            let style = if i == app.current {
-                Style::new().add_modifier(Modifier::REVERSED)
-            } else if b.mention {
-                accent()
+            let (sigil, sigil_color) = buffer_sigil(b.kind);
+            let badge = if b.mention {
+                ("!", ROSE)
             } else if b.unread {
-                Style::new().add_modifier(Modifier::BOLD)
+                ("●", AMBER)
             } else {
-                Style::new()
+                (" ", MUTED_DIM)
             };
-            Line::styled(format!(" {number}{} {}", buffer_marker(b), b.title), style)
+            // Prefix: bar(1) + num(1) + sp(1) + sigil(1) + sp(1) = 5; suffix: sp(1) + badge(1) + sp(1) = 3.
+            let name_budget = width.saturating_sub(8);
+            let title = truncate_display(&b.title, name_budget);
+            let title_w = Span::raw(&title).width();
+            let pad = width.saturating_sub(5 + title_w + 3);
+            let title_style = if b.mention && !active {
+                Style::new().fg(ROSE).bg(bg).add_modifier(Modifier::BOLD)
+            } else if active || b.unread {
+                Style::new().fg(INK).bg(bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(MUTED).bg(bg)
+            };
+            let bar = if active {
+                Span::styled("▎", Style::new().fg(VIOLET).bg(bg))
+            } else {
+                Span::styled(" ", Style::new().bg(bg))
+            };
+            let num_style = Style::new().fg(if active { VIOLET_LIGHT } else { MUTED_DIM }).bg(bg);
+            Line::from(vec![
+                bar,
+                Span::styled(format!("{number} "), num_style),
+                Span::styled(format!("{sigil} "), Style::new().fg(sigil_color).bg(bg)),
+                Span::styled(title, title_style),
+                Span::styled(" ".repeat(pad + 1), Style::new().bg(bg)),
+                Span::styled(badge.0, Style::new().fg(badge.1).bg(bg).add_modifier(Modifier::BOLD)),
+                Span::styled(" ", Style::new().bg(bg)),
+            ])
         })
         .collect();
-    let block = Block::new().borders(Borders::RIGHT).border_style(dim()).title(tr!("tui-buffers"));
-    let inner = block.inner(area);
-    let top = (app.current + 1).saturating_sub(usize::from(inner.height));
-    for (y, i) in (top..app.world.buffers.len()).take(usize::from(inner.height)).enumerate() {
-        mouse.add(Rect::new(inner.x, inner.y + y as u16, inner.width, 1), Target::Buffer(i));
+    for (y, i) in (top..app.world.buffers.len()).take(usize::from(list.height)).enumerate() {
+        mouse.add(Rect::new(list.x, list.y + y as u16, list.width, 1), Target::Buffer(i));
     }
-    frame.render_widget(
-        Paragraph::new(lines).block(block).scroll((top.min(u16::MAX as usize) as u16, 0)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), list);
 }
 
-fn chat_line(line: &ChatLine) -> Line<'static> {
-    let time = Span::styled(format!("{} ", line.time), dim());
-    let style = match line.kind {
-        LineKind::System => dim(),
-        LineKind::Emote => Style::new().add_modifier(Modifier::ITALIC),
-        _ => Style::new(),
-    };
-    let style = if line.mention { accent() } else { style };
-    if line.kind == LineKind::System {
-        return Line::from(vec![time, Span::styled(line.text.clone(), style)]);
-    }
-    let sender = match line.kind {
-        LineKind::Own => Color::Cyan,
-        LineKind::Object => Color::Green,
-        LineKind::OwnerSay => Color::Yellow,
-        _ => Color::White,
-    };
-    let separator = if line.kind == LineKind::Emote {
-        if line.text.starts_with('\'') { "" } else { " " }
+fn chat_lines(line: &ChatLine) -> Vec<Line<'static>> {
+    let row_bg = if line.mention { MENTION_BG } else { Color::Reset };
+    let gutter = if line.mention {
+        Span::styled("▎", Style::new().fg(VIOLET).bg(row_bg))
     } else {
-        ": "
+        Span::raw(" ")
     };
-    Line::from(vec![
-        time,
-        Span::styled(format!("{}{separator}", line.who), style.fg(sender).add_modifier(Modifier::BOLD)),
-        Span::styled(line.text.clone(), style),
-    ])
+    let time = Span::styled(format!("{} ", line.time), Style::new().fg(MUTED_DIM).bg(row_bg));
+    let color = nick_color(line);
+    let body_style = match line.kind {
+        LineKind::System => Style::new().fg(if line.mention { INK } else { MUTED }).bg(row_bg),
+        LineKind::Emote => Style::new()
+            .fg(if line.mention { INK } else { VIOLET_PALE })
+            .bg(row_bg)
+            .add_modifier(Modifier::ITALIC),
+        _ => Style::new().fg(INK).bg(row_bg),
+    };
+    let (display, user_paren, tail) = split_speaker_name(&line.who);
+    let emote_sep = if line.text.starts_with('\'') { "" } else { " " };
+
+    line.text
+        .split('\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            let text = raw.strip_suffix('\r').unwrap_or(raw);
+            if index > 0 && text.is_empty() {
+                return Line::raw("");
+            }
+            let mut spans = Vec::new();
+            if index == 0 {
+                spans.push(gutter.clone());
+                spans.push(time.clone());
+                match line.kind {
+                    LineKind::System => {
+                        spans.push(Span::styled("· ", Style::new().fg(MUTED_DIM).bg(row_bg)));
+                    }
+                    LineKind::Emote => {
+                        spans.push(Span::styled("* ", Style::new().fg(color).bg(row_bg)));
+                        spans.push(Span::styled(
+                            display.to_owned(),
+                            Style::new().fg(color).bg(row_bg).add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                        ));
+                        if !user_paren.is_empty() {
+                            spans.push(Span::styled(
+                                user_paren.to_owned(),
+                                Style::new().fg(MUTED).bg(row_bg).add_modifier(Modifier::ITALIC),
+                            ));
+                        }
+                        if !tail.is_empty() {
+                            spans.push(Span::styled(
+                                tail.to_owned(),
+                                Style::new().fg(MUTED).bg(row_bg).add_modifier(Modifier::ITALIC),
+                            ));
+                        }
+                        if !emote_sep.is_empty() {
+                            spans.push(Span::styled(emote_sep, body_style));
+                        }
+                    }
+                    _ => {
+                        if line.kind == LineKind::OwnerSay {
+                            spans.push(Span::styled("◆ ", Style::new().fg(WARN).bg(row_bg)));
+                        }
+                        spans.push(Span::styled(
+                            display.to_owned(),
+                            Style::new().fg(color).bg(row_bg).add_modifier(Modifier::BOLD),
+                        ));
+                        if !user_paren.is_empty() {
+                            spans.push(Span::styled(user_paren.to_owned(), Style::new().fg(MUTED).bg(row_bg)));
+                        }
+                        if !tail.is_empty() {
+                            spans.push(Span::styled(tail.to_owned(), Style::new().fg(MUTED).bg(row_bg)));
+                        }
+                        spans.push(Span::styled(": ", Style::new().fg(MUTED_DIM).bg(row_bg)));
+                    }
+                }
+            } else {
+                spans.push(gutter.clone());
+                spans.push(Span::styled("      ", Style::new().bg(row_bg)));
+            }
+            spans.push(Span::styled(text.to_owned(), body_style));
+            let mut out = Line::from(spans);
+            if line.mention {
+                out = out.style(Style::new().bg(MENTION_BG));
+            }
+            out
+        })
+        .collect()
 }
 
 fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
     let Some(buffer) = app.world.buffers.get(app.current) else {
         return;
     };
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+
     let base_title = match buffer.kind {
         BufferKind::Im(id) => app.world.chat_name(id),
         _ => buffer.title.clone(),
     };
+    let searching = app.search.is_some();
     let title = match &app.search {
         Some(q) => tr!("tui-search", title = base_title, query = q.clone()),
         None => base_title,
     };
-    let block = Block::new()
-        .padding(ratatui::widgets::Padding::horizontal(1))
-        .title(Span::styled(title, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let (sigil, sigil_color) = buffer_sigil(buffer.kind);
+    let scroll_tag = (app.scroll > 0).then(|| format!(" ↑ {} ", app.scroll));
+    let scroll_w = scroll_tag.as_deref().map_or(0, |s| Span::raw(s).width());
+
+    let mut head_spans = vec![
+        Span::raw(" "),
+        Span::styled(sigil, Style::new().fg(sigil_color).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        Span::styled(
+            title,
+            Style::new().fg(if searching { AMBER } else { INK }).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+    let used = Line::from(head_spans.clone()).width();
+    let rule_w = usize::from(head.width).saturating_sub(used + scroll_w + usize::from(scroll_w > 0));
+    if rule_w > 0 {
+        head_spans.push(Span::styled("─".repeat(rule_w), Style::new().fg(BORDER)));
+    }
+    if let Some(tag) = scroll_tag {
+        head_spans.push(Span::raw(" "));
+        head_spans.push(Span::styled(tag, Style::new().fg(ON_BRIGHT).bg(AMBER).add_modifier(Modifier::BOLD)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(head_spans)), head);
+
+    let inner = inset_horizontal(body, 1);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -406,7 +740,7 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(chat_line)
+        .flat_map(chat_lines)
         .collect();
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let total = paragraph.line_count(inner.width);
@@ -427,7 +761,13 @@ fn draw_typing(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let text = tr!("tui-typing", names = names.join(", "));
-    frame.render_widget(Paragraph::new(Span::styled(text, dim().add_modifier(Modifier::ITALIC))), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("  ✎ ", Style::new().fg(TEAL)),
+            Span::styled(text, Style::new().fg(TEAL).add_modifier(Modifier::ITALIC)),
+        ])),
+        area,
+    );
 }
 
 /// Wraps `text` into rows of `width` columns, and finds where `cursor`
@@ -485,26 +825,51 @@ fn cursor_at_column(text: &str, start: usize, end: usize, column: usize) -> usiz
 fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
     let [head, input] = Layout::vertical([Constraint::Length(1), Constraint::Length(COMPOSER_ROWS as u16)]).areas(area);
     let (mode, mode_style) = match app.mode {
-        Mode::Insert => (tr!("tui-insert"), Style::new().fg(Color::Black).bg(Color::Green)),
-        Mode::Normal => (tr!("tui-normal"), Style::new().fg(Color::Black).bg(Color::Blue)),
+        Mode::Insert => (tr!("tui-insert"), Style::new().fg(ON_BRIGHT).bg(TEAL)),
+        Mode::Normal => (tr!("tui-normal"), Style::new().fg(ON_ACCENT).bg(VIOLET)),
     };
+    let buffer = &app.world.buffers[app.current];
+    let (sigil, sigil_color) = buffer_sigil(buffer.kind);
     let mut spans = vec![
         Span::styled(format!(" {mode} "), mode_style.add_modifier(Modifier::BOLD)),
-        Span::raw(" "),
-        Span::styled(format!("[{}]", app.world.buffers[app.current].title), Style::new().fg(Color::White)),
+        Span::styled("  ", Style::new().bg(BAR)),
+        Span::styled(
+            format!("{sigil} "),
+            Style::new().fg(sigil_color).bg(BAR).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(buffer.title.clone(), Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD)),
     ];
     if !app.dialogs.is_empty() && app.overlay == Overlay::None {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(tr!("tui-dialog-waiting", count = app.dialogs.len() as i64), accent()));
+        spans.push(Span::styled("  ", Style::new().bg(BAR)));
+        spans.push(Span::styled(
+            format!(" ● {} ", tr!("tui-dialog-waiting", count = app.dialogs.len() as i64)),
+            Style::new().fg(AMBER).bg(MENTION_BG).add_modifier(Modifier::BOLD),
+        ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(Color::DarkGray)), head);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(BAR)), head);
     let chats_x = head.x + Span::raw(mode).width() as u16 + 3;
-    let chats = Rect::new(chats_x, head.y, head.right().saturating_sub(chats_x), head.height);
-    mouse.add(chats, Target::Chats);
-    let send_width = (Span::raw(tr!("tui-action-send")).width() as u16 + 4).min(head.width);
+    let send_label = format!(" ↵ {} ", tr!("tui-action-send"));
+    let send_width = (Span::raw(&send_label).width() as u16).min(head.width);
+    let chats = Rect::new(
+        chats_x,
+        head.y,
+        head.right().saturating_sub(send_width).saturating_sub(chats_x),
+        head.height,
+    );
+    if chats.width > 0 {
+        mouse.add(chats, Target::Chats);
+    }
     let send = Rect::new(head.right().saturating_sub(send_width), head.y, send_width, head.height);
-    frame.render_widget(Paragraph::new(format!(" [{}] ", tr!("tui-action-send"))).style(accent()), send);
+    let send_style = if app.input.is_empty() {
+        Style::new().fg(MUTED).bg(RAISED)
+    } else {
+        Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(Paragraph::new(send_label).style(send_style), send);
     mouse.add(send, Target::Send);
+
+    let field_style = Style::new().bg(FIELD).fg(INK);
+    frame.render_widget(Block::new().style(field_style), input);
     let width = usize::from(input.width.saturating_sub(2));
     let (rows, row, col) = wrap_input(&app.input, app.cursor, width);
     let first = row.saturating_sub(COMPOSER_ROWS - 1);
@@ -523,14 +888,23 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap)
         }
         start = end + usize::from(app.input.as_bytes().get(end) == Some(&b'\n'));
     }
+    let prompt_style = Style::new()
+        .fg(if app.mode == Mode::Insert { VIOLET_LIGHT } else { MUTED_DIM })
+        .bg(FIELD)
+        .add_modifier(Modifier::BOLD);
     let shown: Vec<Line> = rows
         .iter()
         .enumerate()
         .skip(first)
         .take(COMPOSER_ROWS)
-        .map(|(i, r)| Line::from(vec![Span::styled(if i == 0 { "> " } else { "  " }, dim()), Span::raw(r.clone())]))
+        .map(|(i, r)| {
+            Line::from(vec![
+                Span::styled(if i == 0 { "❯ " } else { "  " }, prompt_style),
+                Span::styled(r.clone(), field_style),
+            ])
+        })
         .collect();
-    frame.render_widget(Paragraph::new(shown), input);
+    frame.render_widget(Paragraph::new(shown).style(field_style), input);
     if app.mode == Mode::Insert && app.overlay == Overlay::None && !app.searching {
         let x = input.x + 2 + u16::try_from(col).unwrap_or(0);
         let y = input.y + u16::try_from(row - first).unwrap_or(0);
@@ -550,45 +924,110 @@ fn band_label(band: Band) -> &'static str {
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
     let focused = app.focus == Focus::Sidebar;
     mouse.add(area, Target::Sidebar);
+    let radar_count = app.world.radar().len();
+    let online_friends = app
+        .friends
+        .ids()
+        .filter(|id| app.friends.get(*id).is_some_and(|f| f.online))
+        .count();
     let tabs = [
-        (Tab::Radar, tr!("tui-tab-radar")),
-        (Tab::Inspect, tr!("tui-tab-inspect")),
-        (Tab::Friends, tr!("tui-tab-friends")),
-        (Tab::Go, tr!("tui-tab-go")),
+        (
+            Tab::Radar,
+            if radar_count > 0 {
+                format!("{} {radar_count}", tr!("tui-tab-radar"))
+            } else {
+                tr!("tui-tab-radar").to_owned()
+            },
+        ),
+        (
+            Tab::Friends,
+            if online_friends > 0 {
+                format!("{} {online_friends}", tr!("tui-tab-friends"))
+            } else {
+                tr!("tui-tab-friends").to_owned()
+            },
+        ),
+        (Tab::Go, tr!("tui-tab-go").to_owned()),
     ];
     let block = Block::new()
         .borders(Borders::LEFT)
-        .border_style(if focused { accent() } else { dim() });
+        .border_style(Style::new().fg(if focused { VIOLET } else { BORDER }));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let [tab_area, content, actions] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(2)]).areas(inner);
-    let mut x = tab_area.x;
-    let spans: Vec<Span> = tabs
-        .into_iter()
-        .map(|(tab, label)| {
-            let style = if tab == app.tab {
-                Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else {
-                dim()
-            };
-            let text = format!(" {label} ");
-            let width = Span::raw(&text).width() as u16;
-            mouse.add(
-                Rect::new(x, tab_area.y, width.min(tab_area.right().saturating_sub(x)), tab_area.height),
-                Target::Tab(tab),
-            );
-            x = x.saturating_add(width);
-            Span::styled(text, style)
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(Line::from(spans)), tab_area);
-    let inner = content;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let [tab_area, rule_area, content, actions_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .areas(inner);
+
+    let mut x = tab_area.x.saturating_add(1);
+    let mut tab_spans = vec![Span::raw(" ")];
+    let mut active_span = None;
+    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        let active = tab == app.tab;
+        let style = if active && focused {
+            Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD)
+        } else if active {
+            Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        let text = format!(" {label} ");
+        let width = Span::raw(&text).width() as u16;
+        let avail = tab_area.right().saturating_sub(x);
+        if avail > 0 {
+            let rect = Rect::new(x, tab_area.y, width.min(avail), tab_area.height);
+            mouse.add(rect, Target::Tab(tab));
+            if active {
+                active_span = Some((x.saturating_sub(tab_area.x), rect.width));
+            }
+        }
+        x = x.saturating_add(width);
+        tab_spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
+
+    // Subtle divider under tabs, accented under the active tab.
+    if rule_area.width > 0 && rule_area.height > 0 {
+        let mut rule_spans = Vec::new();
+        let total = usize::from(rule_area.width);
+        if let Some((start, len)) = active_span {
+            let start = usize::from(start).min(total);
+            let len = usize::from(len).min(total.saturating_sub(start));
+            let after = total.saturating_sub(start + len);
+            if start > 0 {
+                rule_spans.push(Span::styled("─".repeat(start), Style::new().fg(BORDER)));
+            }
+            if len > 0 {
+                rule_spans.push(Span::styled(
+                    "━".repeat(len),
+                    Style::new().fg(if focused { VIOLET } else { VIOLET_LIGHT }),
+                ));
+            }
+            if after > 0 {
+                rule_spans.push(Span::styled("─".repeat(after), Style::new().fg(BORDER)));
+            }
+        } else {
+            rule_spans.push(Span::styled("─".repeat(total), Style::new().fg(BORDER)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(rule_spans)), rule_area);
+    }
+
+    let inner = inset_horizontal(content, 1);
     let rows = app.rows();
     let pick = app.picked(&rows).filter(|_| focused);
     let mut hits = Vec::new();
     let (lines, selected_row) = match app.tab {
         Tab::Radar => radar_lines(app, pick, &mut hits),
-        Tab::Inspect => (inspect_lines(app), None),
         Tab::Friends => friends_lines(app, pick, &mut hits),
         Tab::Go => go_lines(app, pick, &mut hits),
     };
@@ -624,41 +1063,109 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
     }
     let top = u16::try_from(top).unwrap_or(u16::MAX);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((top, 0)), inner);
-    draw_actions(
+
+    let [act_rule, act_body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(actions_area);
+    draw_rule(frame, act_rule, BORDER);
+    draw_key_actions(
         frame,
-        actions,
+        inset_horizontal(act_body, 1),
         mouse,
+        focused,
         &[
-            (tr!("tui-action-open"), KeyCode::Enter),
-            (tr!("tui-action-im"), KeyCode::Char('m')),
-            (tr!("tui-action-offer"), KeyCode::Char('t')),
-            (tr!("tui-action-request"), KeyCode::Char('T')),
+            ("↵", tr!("tui-action-open"), KeyCode::Enter),
+            ("p", tr!("tui-tab-inspect"), KeyCode::Char('p')),
+            ("m", tr!("tui-action-im"), KeyCode::Char('m')),
+            ("t", tr!("tui-action-offer"), KeyCode::Char('t')),
+            ("T", tr!("tui-action-request"), KeyCode::Char('T')),
         ],
     );
 }
 
-fn draw_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, actions: &[(&str, KeyCode)]) {
-    if actions.is_empty() || area.height == 0 {
+fn draw_key_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: bool, actions: &[(&str, &str, KeyCode)]) {
+    if actions.is_empty() || area.height == 0 || area.width == 0 {
         return;
     }
-    let width = (area.width / actions.len().min(2) as u16).max(1);
-    for (i, (label, key)) in actions.iter().enumerate() {
-        let rect = Rect::new(area.x + (i % 2) as u16 * width, area.y + (i / 2) as u16, width, 1).intersection(area);
-        frame.render_widget(Paragraph::new(format!("[{label}]")).style(accent()), rect);
-        mouse.add(rect, Target::Key(*key));
+    let mut x = area.x;
+    let mut y = area.y;
+    let label_fg = if active { INK } else { MUTED };
+    for (key_hint, label, code) in actions {
+        let key_text = format!(" {key_hint} ");
+        let label_text = format!(" {label}");
+        let w = (Span::raw(&key_text).width() + Span::raw(&label_text).width()) as u16;
+        if x > area.x && x.saturating_add(w) > area.right() {
+            y = y.saturating_add(1);
+            x = area.x;
+        }
+        if y >= area.bottom() {
+            break;
+        }
+        let avail = area.right().saturating_sub(x);
+        if avail == 0 {
+            break;
+        }
+        let rect = Rect::new(x, y, w.min(avail), 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(key_text, Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD)),
+                Span::styled(label_text, Style::new().fg(label_fg)),
+            ])),
+            rect,
+        );
+        mouse.add(rect, Target::Key(*code));
+        x = x.saturating_add(w).saturating_add(2);
     }
 }
 
-fn selected_style(selected: bool) -> Style {
-    if selected {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
+fn draw_modal_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, actions: &[(&str, &str, KeyCode, bool)]) {
+    if actions.is_empty() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    let mut x = area.x;
+    let mut y = area.y;
+    for (key_hint, label, code, primary) in actions {
+        let key_text = format!(" {key_hint} ");
+        let label_text = format!(" {label} ");
+        let w = (Span::raw(&key_text).width() + Span::raw(&label_text).width()) as u16;
+        if x > area.x && x.saturating_add(w) > area.right() {
+            y = y.saturating_add(1);
+            x = area.x;
+        }
+        if y >= area.bottom() {
+            break;
+        }
+        let avail = area.right().saturating_sub(x);
+        if avail == 0 {
+            break;
+        }
+        let rect = Rect::new(x, y, w.min(avail), 1);
+        let (key_style, lbl_style) = if *primary {
+            (
+                Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+                Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD),
+                Style::new().fg(INK).bg(RAISED),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(key_text, key_style),
+                Span::styled(label_text, lbl_style),
+            ])),
+            rect,
+        );
+        mouse.add(rect, Target::Key(*code));
+        x = x.saturating_add(w).saturating_add(2);
     }
 }
 
 fn header(text: &str) -> Line<'static> {
-    Line::styled(text.to_owned(), dim().add_modifier(Modifier::BOLD))
+    Line::from(vec![
+        Span::styled("▸ ", Style::new().fg(VIOLET)),
+        Span::styled(text.to_owned(), Style::new().fg(VIOLET_LIGHT).add_modifier(Modifier::BOLD)),
+    ])
 }
 
 /// Where someone is, in words; "about" when only the coarse map knows.
@@ -667,11 +1174,11 @@ fn place(n: &crate::world::Nearby) -> String {
     if n.coarse { tr!("tui-place-about", place = place) } else { place }
 }
 
-/// Pushes a row, noting its line when it is the selected one.
-fn push_row(
+/// Pushes a styled row, noting its line when it is the selected one.
+fn push_styled_row(
     lines: &mut Vec<Line<'static>>,
     selected_row: &mut Option<usize>,
-    text: String,
+    mut spans: Vec<Span<'static>>,
     selected: bool,
     hits: &mut Vec<(usize, Row)>,
     row: Row,
@@ -680,7 +1187,18 @@ fn push_row(
     if selected {
         *selected_row = Some(lines.len());
     }
-    lines.push(Line::styled(text, selected_style(selected)));
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    if selected {
+        out.push(Span::styled("▎", Style::new().fg(VIOLET).bg(RAISED)));
+        for span in spans.drain(..) {
+            out.push(Span::styled(span.content, span.style.bg(RAISED)));
+        }
+        lines.push(Line::from(out).style(Style::new().bg(RAISED)));
+    } else {
+        out.push(Span::raw(" "));
+        out.extend(spans);
+        lines.push(Line::from(out));
+    }
 }
 
 fn radar_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<Line<'static>>, Option<usize>) {
@@ -694,24 +1212,34 @@ fn radar_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (V
     for n in &radar {
         let b = Band::of(n.distance);
         if band != Some(b) {
+            if band.is_some() {
+                lines.push(Line::raw(""));
+            }
             band = Some(b);
             lines.push(header(band_label(b)));
         }
-        let mut text = format!("{}, {}", n.name, place(n));
+        let selected = pick == Some(Row::Avatar(n.id));
+        let dot_color = NICK_PALETTE[hash_bytes(n.id.as_bytes()) % NICK_PALETTE.len()];
+        let mut spans = vec![
+            Span::styled("● ", Style::new().fg(dot_color)),
+            Span::styled(
+                n.name.clone(),
+                Style::new()
+                    .fg(INK)
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(format!(", {}", place(n)), Style::new().fg(MUTED)),
+        ];
         if n.sitting {
-            text = format!("{text}, {}", tr!("tui-flag-sitting"));
+            spans.push(Span::styled(format!(", {}", tr!("tui-flag-sitting")), Style::new().fg(AMBER)));
         }
         if n.typing {
-            text = format!("{text}, {}", tr!("tui-flag-typing"));
+            spans.push(Span::styled(
+                format!(", {}", tr!("tui-flag-typing")),
+                Style::new().fg(TEAL).add_modifier(Modifier::ITALIC),
+            ));
         }
-        push_row(
-            &mut lines,
-            &mut selected_row,
-            text,
-            pick == Some(Row::Avatar(n.id)),
-            hits,
-            Row::Avatar(n.id),
-        );
+        push_styled_row(&mut lines, &mut selected_row, spans, selected, hits, Row::Avatar(n.id));
     }
     (lines, selected_row)
 }
@@ -720,24 +1248,59 @@ fn friends_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> 
     if app.friends.is_empty() {
         return (vec![Line::styled(tr!("tui-friends-empty"), dim())], None);
     }
+    let sorted = app.friends.sorted(|id| app.world.list_name(id));
+    let online_count = sorted.iter().filter(|id| app.friends.get(**id).is_some_and(|f| f.online)).count();
+    let offline_count = sorted.len().saturating_sub(online_count);
     let mut lines = Vec::new();
     let mut selected_row = None;
-    for id in app.friends.sorted(|id| app.world.list_name(id)) {
+    let mut section = None;
+    for id in sorted {
         let online = app.friends.get(id).is_some_and(|f| f.online);
-        let state = if online {
-            tr!("tui-friend-state-online")
+        if section != Some(online) {
+            if section.is_some() {
+                lines.push(Line::raw(""));
+            }
+            section = Some(online);
+            if online {
+                lines.push(Line::from(vec![
+                    Span::styled("● ", Style::new().fg(SUCCESS)),
+                    Span::styled(
+                        tr!("tui-friends-online", count = online_count as i64),
+                        Style::new().fg(TEAL).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("○ ", Style::new().fg(MUTED_DIM)),
+                    Span::styled(
+                        tr!("tui-friends-offline", count = offline_count as i64),
+                        Style::new().fg(MUTED_DIM).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+        }
+        let selected = pick == Some(Row::Friend(id));
+        let (dot, dot_color, name_fg, state) = if online {
+            ("● ", SUCCESS, INK, tr!("tui-friend-state-online"))
         } else {
-            tr!("tui-friend-state-offline")
+            (
+                "○ ",
+                MUTED_DIM,
+                if selected { INK } else { MUTED_DIM },
+                tr!("tui-friend-state-offline"),
+            )
         };
-        let text = format!("{}, {state}", app.world.list_name(id));
-        push_row(
-            &mut lines,
-            &mut selected_row,
-            text,
-            pick == Some(Row::Friend(id)),
-            hits,
-            Row::Friend(id),
-        );
+        let spans = vec![
+            Span::styled(dot, Style::new().fg(dot_color)),
+            Span::styled(
+                app.world.list_name(id),
+                Style::new()
+                    .fg(name_fg)
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(format!(", {state}"), Style::new().fg(MUTED_DIM)),
+        ];
+        push_styled_row(&mut lines, &mut selected_row, spans, selected, hits, Row::Friend(id));
     }
     (lines, selected_row)
 }
@@ -749,30 +1312,34 @@ fn inspect_lines(app: &App) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match w.names.get(&id) {
         Some(n) => {
-            lines.push(Line::styled(n.display_label(), Style::new().add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(n.display_label(), Style::new().fg(INK).add_modifier(Modifier::BOLD)));
             let account = n.account_line();
             if !account.is_empty() {
-                lines.push(Line::styled(account, dim()));
+                lines.push(Line::styled(account, Style::new().fg(TEAL)));
             }
         }
-        None => lines.push(Line::styled(w.list_name(id), Style::new().add_modifier(Modifier::BOLD))),
+        None => lines.push(Line::styled(w.list_name(id), Style::new().fg(INK).add_modifier(Modifier::BOLD))),
     }
     if !id.is_nil() {
-        lines.push(Line::styled(id.to_string(), dim()));
+        lines.push(Line::styled(id.to_string(), Style::new().fg(MUTED_DIM)));
     }
     if let Some(f) = app.friends.get(id) {
-        lines.push(Line::raw(if f.online {
-            tr!("tui-friend-state-online")
+        let (dot, color, state) = if f.online {
+            ("● ", SUCCESS, tr!("tui-friend-state-online"))
         } else {
-            tr!("tui-friend-state-offline")
-        }));
+            ("○ ", MUTED_DIM, tr!("tui-friend-state-offline"))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(dot, Style::new().fg(color)),
+            Span::styled(state.to_owned(), Style::new().fg(if f.online { INK } else { MUTED })),
+        ]));
     }
     if id != me
         && let Some(n) = w.radar().into_iter().find(|n| n.id == id)
     {
-        lines.push(Line::raw(place(&n)));
+        lines.push(Line::styled(place(&n), Style::new().fg(MUTED)));
         if n.sitting {
-            lines.push(Line::raw(tr!("tui-inspect-sitting")));
+            lines.push(Line::styled(tr!("tui-inspect-sitting"), Style::new().fg(AMBER)));
         }
     }
     lines.push(Line::raw(""));
@@ -782,10 +1349,36 @@ fn inspect_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::styled(tr!("tui-inspect-no-titler"), dim()));
     }
     for text in titler {
-        lines.extend(text.lines().map(|l| Line::raw(l.to_owned())));
+        lines.extend(text.lines().map(|l| Line::styled(l.to_owned(), Style::new().fg(INK))));
         lines.push(Line::raw(""));
     }
     lines
+}
+
+fn draw_inspect(frame: &mut Frame, app: &App, scroll: usize, mouse: &mut MouseMap) {
+    let width = frame.area().width.saturating_sub(4).min(70);
+    let height = frame.area().height.saturating_sub(4).min(24);
+    let inner = overlay_block(frame, tr!("tui-tab-inspect"), tr!("tui-inspect-hint"), width, height, mouse);
+    let [body, act_rule, actions] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+    let paragraph = Paragraph::new(inspect_lines(app))
+        .style(Style::new().bg(PANEL).fg(INK))
+        .wrap(Wrap { trim: false });
+    let top = scroll.min(paragraph.line_count(body.width.max(1)).saturating_sub(usize::from(body.height)));
+    frame.render_widget(paragraph.scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)), body);
+    if body.width > 0 && body.height > 0 {
+        frame.set_cursor_position(Position::new(body.x, body.y));
+    }
+    draw_rule(frame, act_rule, BORDER);
+    draw_modal_actions(
+        frame,
+        actions,
+        mouse,
+        &[
+            ("m", tr!("tui-action-im"), KeyCode::Char('m'), true),
+            ("t", tr!("tui-action-offer"), KeyCode::Char('t'), false),
+            ("T", tr!("tui-action-request"), KeyCode::Char('T'), false),
+        ],
+    );
 }
 
 fn go_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<Line<'static>>, Option<usize>) {
@@ -797,55 +1390,69 @@ fn go_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<
         lines.push(Line::styled(tr!("tui-no-sit-targets"), dim()));
     }
     for t in &targets {
-        let text = format!("{}, {}", t.label, crate::world::describe(t.offset));
-        push_row(
-            &mut lines,
-            &mut selected_row,
-            text,
-            pick == Some(Row::Sit(t.id)),
-            hits,
-            Row::Sit(t.id),
-        );
+        let selected = pick == Some(Row::Sit(t.id));
+        let spans = vec![
+            Span::styled("◇ ", Style::new().fg(VIOLET_PALE)),
+            Span::styled(
+                t.label.clone(),
+                Style::new()
+                    .fg(INK)
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(format!(", {}", crate::world::describe(t.offset)), Style::new().fg(MUTED)),
+        ];
+        push_styled_row(&mut lines, &mut selected_row, spans, selected, hits, Row::Sit(t.id));
     }
+    lines.push(Line::raw(""));
     lines.push(header(tr!("tui-go-people")));
     let people = app.go_people();
     if people.is_empty() {
         lines.push(Line::styled(tr!("tui-radar-empty"), dim()));
     }
     for n in &people {
-        let text = format!("{}, {}", n.name, place(n));
-        push_row(
-            &mut lines,
-            &mut selected_row,
-            text,
-            pick == Some(Row::Person(n.id)),
-            hits,
-            Row::Person(n.id),
-        );
+        let selected = pick == Some(Row::Person(n.id));
+        let spans = vec![
+            Span::styled("◎ ", Style::new().fg(TEAL)),
+            Span::styled(
+                n.name.clone(),
+                Style::new()
+                    .fg(INK)
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(format!(", {}", place(n)), Style::new().fg(MUTED)),
+        ];
+        push_styled_row(&mut lines, &mut selected_row, spans, selected, hits, Row::Person(n.id));
     }
+    lines.push(Line::raw(""));
     lines.push(header(tr!("tui-go-ao")));
-    lines.push(Line::raw(tr!(
-        "tui-ao-state",
-        enabled = on_off(app.ao.enabled),
-        sits = on_off(app.ao.sits)
-    )));
+    lines.push(Line::styled(
+        tr!("tui-ao-state", enabled = on_off(app.ao.enabled), sits = on_off(app.ao.sits)),
+        Style::new().fg(MUTED),
+    ));
     if app.ao.sets.is_empty() {
         lines.push(Line::styled(tr!("tui-ao-none"), dim()));
     }
     for (i, set) in app.ao.sets.iter().enumerate() {
-        let text = if i == app.ao.selected {
+        let active = i == app.ao.selected;
+        let selected = pick == Some(Row::AoSet(i));
+        let text = if active {
             tr!("tui-ao-set-active", name = set.name.clone())
         } else {
             set.name.clone()
         };
-        push_row(
-            &mut lines,
-            &mut selected_row,
-            text,
-            pick == Some(Row::AoSet(i)),
-            hits,
-            Row::AoSet(i),
-        );
+        let spans = vec![
+            Span::styled(
+                if active { "● " } else { "○ " },
+                Style::new().fg(if active { TEAL } else { MUTED_DIM }),
+            ),
+            Span::styled(
+                text,
+                Style::new()
+                    .fg(if active || selected { INK } else { MUTED })
+                    .add_modifier(if active || selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ];
+        push_styled_row(&mut lines, &mut selected_row, spans, selected, hits, Row::AoSet(i));
     }
     (lines, selected_row)
 }
@@ -865,14 +1472,23 @@ fn overlay_block(frame: &mut Frame, title: &str, hint: &str, width: u16, height:
     let area = centered(frame.area(), width, height);
     frame.render_widget(Clear, area);
     let block = Block::bordered()
-        .border_style(accent())
-        .title(Span::styled(format!(" {title} "), Style::new().add_modifier(Modifier::BOLD)))
-        .title_bottom(Span::styled(format!(" {hint} "), dim()));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(VIOLET).bg(PANEL))
+        .style(Style::new().bg(PANEL).fg(INK))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(format!(" {hint} "), Style::new().fg(MUTED).bg(PANEL)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if area.width >= 5 && area.height > 0 {
+    if area.width >= 6 && area.height > 0 {
         let close = Rect::new(area.right() - 4, area.y, 3, 1);
-        frame.render_widget(Paragraph::new("[x]").style(accent()), close);
+        frame.render_widget(
+            Paragraph::new(" × ").style(Style::new().fg(MUTED).bg(RAISED).add_modifier(Modifier::BOLD)),
+            close,
+        );
         mouse.add(close, Target::Key(KeyCode::Esc));
     }
     inner
@@ -882,66 +1498,115 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
     let Some((index, prompt)) = app.dialogs.items.iter().enumerate().find(|(_, p)| p.id == id) else {
         return;
     };
-    let lines: Vec<Line> = prompt.body.lines().map(|l| Line::raw(l.to_owned())).collect();
+    let lines: Vec<Line> = prompt
+        .body
+        .lines()
+        .map(|l| Line::styled(l.to_owned(), Style::new().fg(INK)))
+        .collect();
     let hint = match &prompt.kind {
         Kind::Menu { .. } => tr!("tui-menu-hint"),
         Kind::TextBox { .. } => tr!("tui-textbox-hint"),
+        Kind::Url { .. } => tr!("tui-url-hint"),
         _ => tr!("tui-prompt-hint"),
     };
     let title = format!("{} ({}/{})", prompt.title, index + 1, app.dialogs.len());
-    let width = frame.area().width.saturating_sub(4).min(70);
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let body_height = paragraph.line_count(width.saturating_sub(2).max(1));
+    let width = frame.area().width.saturating_sub(4).min(72);
+    let paragraph = Paragraph::new(lines)
+        .style(Style::new().bg(PANEL).fg(INK))
+        .wrap(Wrap { trim: false });
+    let body_height = paragraph.line_count(width.saturating_sub(4).max(1));
     let controls_height = match &prompt.kind {
         Kind::Menu { buttons, .. } => buttons.len().div_ceil(3) as u16,
-        _ => 2,
+        Kind::TextBox { .. } => 2,
+        _ => 1,
     };
-    let height = (body_height as u16).saturating_add(controls_height).saturating_add(4);
+    let height = (body_height as u16).saturating_add(controls_height).saturating_add(5);
     let inner = overlay_block(frame, &title, hint, width, height, mouse);
-    let [body, controls] = Layout::vertical([Constraint::Min(0), Constraint::Length(controls_height)]).areas(inner);
+    let [body, rule, controls] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(controls_height)]).areas(inner);
     frame.render_widget(paragraph, body);
+    draw_rule(frame, rule, BORDER);
     match &prompt.kind {
         Kind::Menu { buttons, .. } => {
             for (y, row) in dialogs::menu_rows(buttons.len()).into_iter().enumerate() {
                 let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3])
+                    .spacing(1)
                     .split(Rect::new(controls.x, controls.y + y as u16, controls.width, 1).intersection(controls));
                 for (col, i) in row.into_iter().enumerate() {
+                    let hk = dialogs::hotkey(i);
+                    let lbl = truncate_display(&buttons[i], usize::from(cols[col].width).saturating_sub(5));
                     frame.render_widget(
-                        Paragraph::new(format!("[{}] {}", dialogs::hotkey(i), buttons[i])).style(accent()),
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                format!(" {hk} "),
+                                Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(format!(" {lbl} "), Style::new().fg(INK).bg(RAISED)),
+                        ]))
+                        .style(Style::new().bg(RAISED)),
                         cols[col],
                     );
-                    mouse.add(cols[col], Target::Key(KeyCode::Char(dialogs::hotkey(i))));
+                    mouse.add(cols[col], Target::Key(KeyCode::Char(hk)));
                 }
             }
         }
         Kind::TextBox { .. } => {
             let [input, send] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(controls);
-            frame.render_widget(Paragraph::new(format!("> {text}")), input);
+            let field_style = Style::new().bg(FIELD).fg(INK);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("❯ ", Style::new().fg(VIOLET_LIGHT).bg(FIELD).add_modifier(Modifier::BOLD)),
+                    Span::styled(text.to_owned(), field_style),
+                ]))
+                .style(field_style),
+                input,
+            );
             frame.set_cursor_position(Position::new(
                 (input.x + 2 + Span::raw(text).width() as u16).min(input.right().saturating_sub(1)),
                 input.y,
             ));
-            draw_actions(frame, send, mouse, &[(tr!("tui-action-send"), KeyCode::Enter)]);
+            draw_modal_actions(frame, send, mouse, &[("↵", tr!("tui-action-send"), KeyCode::Enter, true)]);
         }
-        _ => draw_actions(
+        Kind::Url { .. } => draw_modal_actions(
             frame,
             controls,
             mouse,
-            &[(tr!("tui-yes"), KeyCode::Char('y')), (tr!("tui-no"), KeyCode::Char('n'))],
+            &[
+                ("y", tr!("tui-url-open"), KeyCode::Char('y'), true),
+                ("n", tr!("tui-no"), KeyCode::Char('n'), false),
+            ],
+        ),
+        _ => draw_modal_actions(
+            frame,
+            controls,
+            mouse,
+            &[
+                ("y", tr!("tui-yes"), KeyCode::Char('y'), true),
+                ("n", tr!("tui-no"), KeyCode::Char('n'), false),
+            ],
         ),
     }
 }
 
 fn draw_palette(frame: &mut Frame, query: &str, selected: usize, matches: &[crate::app::Entry], mouse: &mut MouseMap) {
-    let width = frame.area().width.saturating_sub(4).min(70);
+    let width = frame.area().width.saturating_sub(4).min(72);
     let height = frame.area().height.saturating_sub(4).min(20);
     let inner = overlay_block(frame, tr!("tui-palette"), tr!("tui-palette-hint"), width, height, mouse);
-    let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let [input, rule, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let field_style = Style::new().bg(FIELD).fg(INK);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled("> ", accent()), Span::raw(query.to_owned())])),
+        Paragraph::new(Line::from(vec![
+            Span::styled("❯ ", Style::new().fg(VIOLET_LIGHT).bg(FIELD).add_modifier(Modifier::BOLD)),
+            Span::styled(query.to_owned(), field_style),
+        ]))
+        .style(field_style),
         input,
     );
-    frame.set_cursor_position(Position::new(input.x + 2 + Span::raw(query).width() as u16, input.y));
+    frame.set_cursor_position(Position::new(
+        (input.x + 2 + Span::raw(query).width() as u16).min(input.right().saturating_sub(1)),
+        input.y,
+    ));
+    draw_rule(frame, rule, BORDER);
     if matches.is_empty() {
         frame.render_widget(Paragraph::new(Span::styled(tr!("tui-no-match"), dim())), list);
         return;
@@ -955,18 +1620,23 @@ fn draw_palette(frame: &mut Frame, query: &str, selected: usize, matches: &[crat
         .take(rows)
         .map(|(i, e)| {
             mouse.add(Rect::new(list.x, list.y + (i - top) as u16, list.width, 1), Target::Palette(i));
-            let style = if i == selected {
-                Style::new().add_modifier(Modifier::REVERSED)
+            if i == selected {
+                Line::from(vec![
+                    Span::styled("▎", Style::new().fg(VIOLET).bg(RAISED)),
+                    Span::styled(format!(" {:<10}", e.kind), Style::new().fg(VIOLET_PALE).bg(RAISED)),
+                    Span::styled(e.label.clone(), Style::new().fg(INK).bg(RAISED).add_modifier(Modifier::BOLD)),
+                ])
+                .style(Style::new().bg(RAISED))
             } else {
-                Style::new()
-            };
-            Line::from(vec![
-                Span::styled(format!("{:<10}", e.kind), dim()),
-                Span::styled(e.label.clone(), style),
-            ])
+                Line::from(vec![
+                    Span::styled(" ", Style::new().bg(PANEL)),
+                    Span::styled(format!(" {:<10}", e.kind), Style::new().fg(MUTED_DIM).bg(PANEL)),
+                    Span::styled(e.label.clone(), Style::new().fg(INK).bg(PANEL)),
+                ])
+            }
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), list);
+    frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)), list);
 }
 
 fn draw_text_overlay(frame: &mut Frame, title: &str, lines: Vec<Line>, scroll: usize, hint: &str, mouse: &mut MouseMap) {
@@ -976,6 +1646,7 @@ fn draw_text_overlay(frame: &mut Frame, title: &str, lines: Vec<Line>, scroll: u
     let text = Text::from(lines);
     frame.render_widget(
         Paragraph::new(text)
+            .style(Style::new().bg(PANEL).fg(INK))
             .wrap(Wrap { trim: false })
             .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
         inner,
@@ -1007,6 +1678,32 @@ mod tests {
             },
             now,
         );
+    }
+
+    #[test]
+    fn tui_transcript_renders_multiline_chat_with_blank_lines() {
+        let mut app = app();
+        app.on_net(
+            aurora_net::NetEvent::Chat(aurora_net::ChatMessage {
+                region: Some(app.world.region),
+                from_name: "Test Resident".into(),
+                source_id: uuid::Uuid::from_u128(123),
+                owner_id: uuid::Uuid::from_u128(123),
+                source_type: aurora_net::ChatSourceType::Agent,
+                chat_type: aurora_net::ChatType::Normal,
+                position: glam::Vec3::ZERO,
+                message: "first\r\nsecond\n\nfourth".into(),
+            }),
+            Instant::now(),
+        );
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).expect("test backend");
+        terminal.draw(|frame| draw_transcript(frame, &app, frame.area())).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert!(row(1).contains("Test: first"));
+        assert!(row(2).contains("second"));
+        assert!(row(3).trim().is_empty());
+        assert!(row(4).contains("fourth"));
     }
 
     #[test]
@@ -1162,6 +1859,29 @@ mod tests {
     }
 
     #[test]
+    fn tui_mouse_opens_only_the_accepted_url() {
+        let mut app = app();
+        let mut mouse = MouseMap::default();
+        let now = Instant::now();
+        let url = "https://example.invalid/";
+        let id = app
+            .dialogs
+            .push("Link".into(), format!("Visit\n{url}"), Kind::Url { url: url.into() });
+        app.overlay = Overlay::Dialog { id, text: String::new() };
+        render_mouse(&app, &mut mouse, 80, 24);
+        assert!(app.open_urls.is_empty());
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('y')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.open_urls, [url]);
+        assert!(app.dialogs.is_empty());
+    }
+
+    #[test]
     fn tui_mouse_palette_selects_the_clicked_result() {
         let mut app = app();
         let mut mouse = MouseMap::default();
@@ -1199,6 +1919,52 @@ mod tests {
     }
 
     #[test]
+    fn tui_mouse_inspect_is_modal_and_returns_to_selected_friend() {
+        let mut app = app();
+        let mut mouse = MouseMap::default();
+        let now = Instant::now();
+        let friend = uuid::Uuid::from_u128(77);
+        app.friends.form(friend);
+        app.world.set_legacy_name(friend, "Test", "Resident");
+        app.tab = Tab::Friends;
+        app.sidebar = true;
+        app.focus = Focus::Sidebar;
+        app.mode = Mode::Normal;
+        app.pick = Some(Row::Friend(friend));
+        render_mouse(&app, &mut mouse, 120, 40);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('p')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.overlay, Overlay::Inspect { scroll: 0 });
+        let text = screen(120, 40, &app);
+        assert!(text.contains(&friend.to_string()), "{text}");
+        assert!(text.contains(tr!("tui-inspect-no-titler")), "{text}");
+        render_mouse(&app, &mut mouse, 120, 40);
+        assert!(
+            !mouse
+                .targets
+                .iter()
+                .any(|(_, t)| matches!(t, Target::Row(_) | Target::Tab(_) | Target::Send))
+        );
+        mouse_event(&mut mouse, &mut app, Target::Sidebar, MouseEventKind::ScrollDown, now);
+        assert_eq!(app.overlay, Overlay::Inspect { scroll: 1 });
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Esc),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.tab, Tab::Friends);
+        assert_eq!(app.pick, Some(Row::Friend(friend)));
+    }
+
+    #[test]
     fn tui_wrap_input_places_cursor() {
         let (rows, row, col) = wrap_input("hello world", 11, 5);
         assert_eq!(rows, ["hello", " worl", "d"]);
@@ -1230,6 +1996,47 @@ mod tests {
     }
 
     #[test]
+    fn tui_speaker_split_and_truncation() {
+        assert_eq!(
+            split_speaker_name("Goddess Sublime (xrelaxationx)"),
+            ("Goddess Sublime", " (xrelaxationx)", "")
+        );
+        assert_eq!(
+            split_speaker_name("Öℓєтнєα вυттєявυη (olethea.rabbit) whispers"),
+            ("Öℓєтнєα вυттєявυη", " (olethea.rabbit)", " whispers")
+        );
+        assert_eq!(split_speaker_name("Danika Fireheart"), ("Danika Fireheart", "", ""));
+        assert_eq!(split_speaker_name("Object (two words)"), ("Object (two words)", "", ""));
+        assert_eq!(truncate_display("Local", 10), "Local");
+        assert_eq!(truncate_display("! The 305 ! - Roleplay Community", 15), "! The 305 ! - …");
+        assert_eq!(truncate_display("日本語テスト", 5), "日本…");
+        assert_eq!(truncate_display("abc", 1), "…");
+        assert_eq!(truncate_display("abc", 0), "");
+    }
+
+    #[test]
+    fn tui_renders_aurora_layout_and_friends_sections() {
+        let now = Instant::now();
+        let mut app = app();
+        let alice = uuid::Uuid::from_u128(10);
+        let bob = uuid::Uuid::from_u128(11);
+        app.friends.form(alice);
+        app.friends.form(bob);
+        app.friends.set_online(&[alice], true);
+        app.world.set_legacy_name(alice, "Alice", "Online");
+        app.world.set_legacy_name(bob, "Bob", "Offline");
+        app.tab = Tab::Friends;
+        app.sidebar = true;
+        let out = screen(130, 30, &app);
+        assert!(out.contains("SLT"), "{out}");
+        assert!(out.contains(&tr!("tui-friends-online", count = 1)), "{out}");
+        assert!(out.contains(&tr!("tui-friends-offline", count = 1)), "{out}");
+        assert!(out.contains("Alice Online"), "{out}");
+        assert!(out.contains("Bob Offline"), "{out}");
+        let _ = now;
+    }
+
+    #[test]
     fn tui_renders_small_and_large_panes() {
         let now = std::time::Instant::now();
         let login = crate::login::offline();
@@ -1248,7 +2055,6 @@ mod tests {
         app.sidebar = true;
         for (tab, expect) in [
             (Tab::Radar, tr!("tui-radar-empty").to_owned()),
-            (Tab::Inspect, tr!("tui-inspect-no-titler").to_owned()),
             (Tab::Friends, tr!("tui-friend-state-online").to_owned()),
             (Tab::Go, tr!("tui-sit-targets").to_owned()),
         ] {
@@ -1258,6 +2064,11 @@ mod tests {
             for (width, height) in [(1, 1), (20, 8), (80, 24)] {
                 render_mouse(&app, &mut MouseMap::default(), width, height);
             }
+        }
+        app.inspect = Some(friend);
+        app.overlay = Overlay::Inspect { scroll: 0 };
+        for (width, height) in [(1, 1), (20, 8), (80, 24), (120, 40)] {
+            render_mouse(&app, &mut MouseMap::default(), width, height);
         }
     }
 }
