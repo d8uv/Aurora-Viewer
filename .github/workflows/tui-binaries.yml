@@ -1,0 +1,81 @@
+name: Temporary TUI binaries
+
+on:
+  push:
+    branches: [chore/tui-binaries]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.100.0-slim-bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake git perl pkg-config
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 369e8e10936b382966fea8496745da33f109a6cc
+          fetch-depth: 0
+      - name: Build and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.machine }}"
+          cargo build --locked -p aurora-tui
+          target/debug/aurora-tui --version
+          target/debug/aurora-tui --help
+          ldd target/debug/aurora-tui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aurora-tui-linux-${{ matrix.arch }}
+          path: target/debug/aurora-tui
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: macos-arm64
+            executable: target/debug/aurora-tui
+          - runner: windows-latest
+            arch: windows-x86-64
+            executable: target/debug/aurora-tui.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 369e8e10936b382966fea8496745da33f109a6cc
+          fetch-depth: 0
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: Build and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo build --locked -p aurora-tui
+          "${{ matrix.executable }}" --version
+          "${{ matrix.executable }}" --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aurora-tui-${{ matrix.arch }}
+          path: ${{ matrix.executable }}
+          if-no-files-found: error
+          retention-days: 30
