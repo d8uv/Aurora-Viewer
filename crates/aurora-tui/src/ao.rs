@@ -8,6 +8,9 @@
 //   newview/aoset.h
 //     Copyright (C) 2011, Zi Ree @ Second Life
 //     originally LGPL 2.1 only
+//   llcharacter/llanimationstates.cpp
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
 // Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
 // Project, Inc. Translated to Rust and modified by the Aurora Viewer
 // contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
@@ -23,13 +26,18 @@
 //! default motion in the local skeleton: there is no skeleton here, so the
 //! state is read from the server's list of our playing animations
 //! (`AvatarAnimation`), and the override is started and stopped with
-//! `AgentAnimation`. The override plays above the default motion, which is
-//! what other residents see either way.
+//! `AgentAnimation`. Stock stands are stopped while overridden, as in
+//! AOEngine::enable; stock sits stay authoritative for the sit/stand transition.
 
 use crate::inventory::{AT_ANIMATION, AT_LINK, Inventory};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+#[path = "../../aurora-viewer/src/ao/cycle.rs"]
+pub mod cycle;
+use cycle::Cursor;
+pub use cycle::Cycle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
@@ -193,9 +201,7 @@ impl State {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Slot {
-    /// Seconds between two animations (`CT`), 0 for never.
-    pub seconds: f32,
-    pub random: bool,
+    pub cycle: Cycle,
     /// (name, animation asset id), in the folder's order.
     pub anims: Vec<(String, Uuid)>,
 }
@@ -263,15 +269,8 @@ pub fn discover(inv: &Inventory) -> (Vec<Set>, Vec<Uuid>) {
             let Some(state) = State::parse(params[0]) else {
                 continue;
             };
-            let seconds = params
-                .iter()
-                .find_map(|p| p.strip_prefix("CT").and_then(|v| v.parse::<f32>().ok()))
-                .filter(|s| s.is_finite())
-                .unwrap_or(0.0)
-                .clamp(0.0, 86400.0);
             let mut slot = Slot {
-                seconds,
-                random: params.contains(&"RN"),
+                cycle: Cycle::parse(&params),
                 anims: Vec::new(),
             };
             // The state's own links, then those of its groups (subfolders).
@@ -311,9 +310,19 @@ pub struct Ao {
     pub sets: Vec<Set>,
     pub selected: usize,
     pub state: Option<State>,
+    /// Furniture scripts can stop every stock sit; the avatar parent still
+    /// tells us not to hold a suppressed stand over their pose.
+    pub on_object: bool,
     /// The override playing, and its index in its slot.
     pub playing: Option<(State, usize, Uuid)>,
-    since: Instant,
+    state_since: Instant,
+    cursors: HashMap<State, Cursor>,
+    cycle_overrides: HashMap<(Uuid, State), Cycle>,
+    signals: Vec<Uuid>,
+    suppressed_stands: Vec<Uuid>,
+    confirmed: bool,
+    requested: Instant,
+    retries: u8,
     rng: u64,
 }
 
@@ -329,28 +338,46 @@ impl Ao {
             sets: Vec::new(),
             selected: 0,
             state: None,
+            on_object: false,
             playing: None,
-            since: Instant::now(),
+            state_since: Instant::now(),
+            cursors: HashMap::new(),
+            cycle_overrides: HashMap::new(),
+            signals: Vec::new(),
+            suppressed_stands: Vec::new(),
+            confirmed: false,
+            requested: Instant::now(),
+            retries: 0,
             rng: seed | 1,
         }
     }
 
-    fn random(&mut self, n: usize) -> usize {
+    fn random(rng: &mut u64, n: usize) -> usize {
         // xorshift64: a pick among a handful of animations needs no more.
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng % n.max(1) as u64) as usize
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        (*rng % n.max(1) as u64) as usize
     }
 
     /// New sets from discovery; keeps the selected set by id.
-    pub fn set_sets(&mut self, sets: Vec<Set>) {
+    pub fn set_sets(&mut self, mut sets: Vec<Set>) {
         let keep = self.sets.get(self.selected).map(|s| s.id);
+        for set in &mut sets {
+            for (state, slot) in &mut set.states {
+                if let Some(cycle) = self.cycle_overrides.get(&(set.id, *state)) {
+                    slot.cycle = cycle.clone();
+                }
+            }
+        }
         self.sets = sets;
         self.selected = keep
             .and_then(|id| self.sets.iter().position(|s| s.id == id))
             .or_else(|| self.sets.iter().position(|s| s.default))
             .unwrap_or(0);
+        if keep != self.set().map(|s| s.id) {
+            self.cursors.clear();
+        }
     }
 
     pub fn set(&self) -> Option<&Set> {
@@ -370,36 +397,80 @@ impl Ao {
     /// Feeds the server's list of our playing animations and the clock;
     /// returns the AgentAnimation changes to send.
     pub fn update(&mut self, now: Instant, playing: Option<&[Uuid]>) -> Vec<(Uuid, bool)> {
+        let previous_state = self.state;
         if let Some(p) = playing {
-            self.state = State::current(p);
+            self.signals = p.to_vec();
+            if self.playing.is_some_and(|(_, _, id)| p.contains(&id)) {
+                self.confirmed = true;
+            }
+        }
+        // Stopping our stock stand must not look like the avatar stopped
+        // standing. A real movement signal or seat parent replaces this hold.
+        self.state = if self.on_object {
+            State::current(&self.signals).filter(|state| *state == State::Sitting)
+        } else {
+            State::current(&self.signals)
+                .or_else(|| (!self.suppressed_stands.is_empty() && self.state == Some(State::Standing)).then_some(State::Standing))
+        };
+        if self.state != previous_state {
+            self.state_since = now;
+        }
+        for (state, cursor) in &mut self.cursors {
+            if self.state != Some(*state) {
+                cursor.signal = None;
+                cursor.next = None;
+            }
         }
         let state = self.state;
         let mut out = Vec::new();
         let Some(slot) = self.wanted(state).cloned() else {
+            for cursor in self.cursors.values_mut() {
+                cursor.signal = None;
+                cursor.next = None;
+            }
             if let Some((_, _, anim)) = self.playing.take() {
                 out.push((anim, false));
             }
+            if !self.suppressed_stands.is_empty() && state == Some(State::Standing) {
+                out.push((State::Standing.motion(), true));
+            }
+            self.suppressed_stands.clear();
             return out;
         };
         let state = state.expect("wanted() needs a state");
-        let index = match self.playing {
-            Some((s, i, _)) if s == state => {
-                let elapsed = now.duration_since(self.since);
-                if slot.seconds > 0.0 && elapsed >= Duration::from_secs_f32(slot.seconds) && slot.anims.len() > 1 {
-                    if slot.random {
-                        let r = self.random(slot.anims.len() - 1);
-                        (i + 1 + r) % slot.anims.len()
-                    } else {
-                        (i + 1) % slot.anims.len()
-                    }
-                } else {
-                    i.min(slot.anims.len() - 1)
+        let rng = &mut self.rng;
+        let (index, _) = self
+            .cursors
+            .entry(state)
+            .or_default()
+            .pick(slot.anims.len(), &slot.cycle, self.state_since, now, &mut |n| Self::random(rng, n))
+            .expect("wanted() excludes empty slots");
+        if state == State::Standing {
+            for id in &self.signals {
+                if State::of_motion(*id) == Some(State::Standing) && *id != slot.anims[index].1 && !self.suppressed_stands.contains(id) {
+                    out.push((*id, false));
+                    self.suppressed_stands.push(*id);
                 }
             }
-            _ if slot.random => self.random(slot.anims.len()),
-            _ => 0,
-        };
+        } else {
+            self.suppressed_stands.clear();
+        }
         self.switch(now, state, index, &slot, &mut out);
+        // A reliable packet can be acknowledged before the simulator actually
+        // accepts its animation (notably during arrival). Bound recovery, and
+        // never restart a confirmed one-shot when it ends naturally.
+        if !self.confirmed && now.saturating_duration_since(self.requested) >= Duration::from_secs(2) {
+            if self.retries < 3 {
+                self.retries += 1;
+                self.requested = now;
+                let id = slot.anims[index].1;
+                log::warn!("AO start not confirmed; retry {} for {id}", self.retries);
+                out.push((id, true));
+            } else if self.retries == 3 {
+                self.retries += 1;
+                log::error!("AO start was not confirmed after three retries");
+            }
+        }
         out
     }
 
@@ -415,7 +486,19 @@ impl Ao {
         }
         out.push((anim, true));
         self.playing = Some((state, index, anim));
-        self.since = now;
+        self.requested = now;
+        self.confirmed = self.signals.contains(&anim);
+        self.retries = 0;
+    }
+
+    /// The new region must receive its own start, even for the same AO slot.
+    pub fn region_changed(&mut self) {
+        self.state = None;
+        self.cursors.clear();
+        self.playing = None;
+        self.signals.clear();
+        self.suppressed_stands.clear();
+        self.confirmed = false;
     }
 
     /// `n` / `N`: the next or previous animation of the current state.
@@ -428,7 +511,12 @@ impl Ao {
         let n = slot.anims.len();
         let i = self.playing.filter(|(s, _, _)| *s == state).map(|(_, i, _)| i).unwrap_or(0);
         let next = if forward { (i + 1) % n } else { (i + n - 1) % n };
+        let cursor = self.cursors.entry(state).or_default();
+        cursor.index = next;
+        cursor.next = None;
+        cursor.manual = true;
         self.switch(now, state, next, &slot, &mut out);
+        out.extend(self.update(now, None));
         out
     }
 
@@ -442,11 +530,29 @@ impl Ao {
         self.update(now, None)
     }
 
+    pub fn cycle(&self) -> Option<&Cycle> {
+        Some(&self.set()?.states.get(&self.state.unwrap_or(State::Standing))?.cycle)
+    }
+
+    pub fn toggle_cycle(&mut self, now: Instant) -> Vec<(Uuid, bool)> {
+        let state = self.state.unwrap_or(State::Standing);
+        let Some(set) = self.sets.get_mut(self.selected) else {
+            return Vec::new();
+        };
+        let Some(slot) = set.states.get_mut(&state) else {
+            return Vec::new();
+        };
+        slot.cycle = slot.cycle.toggled();
+        self.cycle_overrides.insert((set.id, state), slot.cycle.clone());
+        self.update(now, None)
+    }
+
     pub fn select(&mut self, now: Instant, index: usize) -> Vec<(Uuid, bool)> {
         if index >= self.sets.len() {
             return Vec::new();
         }
         self.selected = index;
+        self.cursors.clear();
         let mut out = Vec::new();
         if let Some((_, _, old)) = self.playing.take() {
             out.push((old, false));
@@ -455,11 +561,12 @@ impl Ao {
         out
     }
 
-    /// `[AO: Set ▸ Anim]` for the status bar.
+    /// The selected set and simulator-confirmed animation for the Go panel.
     pub fn status(&self) -> Option<(String, String)> {
         let set = self.set()?;
         let anim = self
             .playing
+            .filter(|(_, _, id)| self.signals.contains(id))
             .and_then(|(s, i, _)| set.states.get(&s).and_then(|slot| slot.anims.get(i)).map(|(n, _)| n.clone()))
             .unwrap_or_else(|| "-".into());
         Some((set.name.clone(), anim))
@@ -534,7 +641,7 @@ mod tests {
         let set = &sets[0];
         assert!(set.sits && set.default && set.name == "Default");
         let stand = &set.states[&State::Standing];
-        assert_eq!(stand.seconds, 10.0);
+        assert_eq!(stand.cycle.seconds, 10.0);
         assert_eq!(
             stand.anims.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             ["Stand A", "Stand B"]
@@ -544,12 +651,17 @@ mod tests {
     #[test]
     fn tui_ao_overrides_and_cycles() {
         let mut ao = Ao::new(true);
-        ao.set_sets(discover(&inventory()).0);
+        let mut inv = inventory();
+        inv.folders.get_mut(&Uuid::from_u128(5)).expect("state").name = "Stand.1:CT10:CY".into();
+        ao.set_sets(discover(&inv).0);
         let t = Instant::now();
-        let stand_a = Uuid::from_u128(201);
-        let stand_b = Uuid::from_u128(200);
-        assert_eq!(ao.update(t, Some(&[State::Standing.motion()])), vec![(stand_a, true)]);
-        assert!(ao.update(t + Duration::from_secs(5), Some(&[State::Standing.motion()])).is_empty());
+        let stand_a = Uuid::from_u128(200);
+        let stand_b = Uuid::from_u128(201);
+        assert_eq!(
+            ao.update(t, Some(&[State::Standing.motion()])),
+            vec![(State::Standing.motion(), false), (stand_a, true)]
+        );
+        assert!(ao.update(t + Duration::from_secs(5), Some(&[stand_a])).is_empty());
         assert_eq!(
             ao.update(t + Duration::from_secs(11), None),
             vec![(stand_a, false), (stand_b, true)]
@@ -557,9 +669,153 @@ mod tests {
         // Sitting on an object: the sit override, while SO is on.
         let sit = Uuid::from_u128(202);
         let playing = [State::Standing.motion(), State::Sitting.motion()];
-        assert_eq!(ao.update(t, Some(&playing)), vec![(stand_b, false), (sit, true)]);
-        assert_eq!(ao.toggle_sits(t), vec![(sit, false)]);
-        assert!(ao.toggle(t).is_empty());
+        let seated = t + Duration::from_secs(12);
+        assert_eq!(ao.update(seated, Some(&playing)), vec![(stand_b, false), (sit, true)]);
+        assert_eq!(ao.toggle_sits(seated), vec![(sit, false)]);
+        assert!(ao.toggle(seated).is_empty());
         assert!(!ao.enabled);
+    }
+
+    #[test]
+    fn tui_ao_entry_cycle_keeps_its_cursor_across_standing_transitions() {
+        let mut inv = inventory();
+        inv.folders.get_mut(&Uuid::from_u128(5)).expect("state").name = "Standing:CY".into();
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inv).0);
+        let t = Instant::now();
+        let a = Uuid::from_u128(201);
+        let b = Uuid::from_u128(200);
+        assert_eq!(
+            ao.update(t, Some(&[State::Standing.motion()])),
+            [(State::Standing.motion(), false), (b, true)]
+        );
+        ao.update(t, Some(&[b]));
+        assert!(ao.update(t + Duration::from_secs(60), None).is_empty(), "zero CT has no timer");
+        assert_eq!(
+            ao.update(t + Duration::from_secs(61), Some(&[State::Walking.motion()])),
+            [(b, false)]
+        );
+        assert_eq!(
+            ao.update(t + Duration::from_secs(62), Some(&[State::Standing.motion()])),
+            [(State::Standing.motion(), false), (a, true)],
+            "state re-entry advances instead of restarting the first stand"
+        );
+        assert_eq!(ao.step(t + Duration::from_secs(63), true), [(a, false), (b, true)]);
+        assert_eq!(ao.step(t + Duration::from_secs(64), false), [(b, false), (a, true)]);
+    }
+
+    #[test]
+    fn tui_ao_cy_gates_timer_and_manual_step_rearms_it() {
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inventory()).0);
+        let t = Instant::now();
+        let a = Uuid::from_u128(201);
+        let b = Uuid::from_u128(200);
+        ao.update(t, Some(&[State::Standing.motion()]));
+        ao.update(t, Some(&[a]));
+        assert!(
+            ao.update(t + Duration::from_secs(20), None).is_empty(),
+            "CT alone does not enable cycling"
+        );
+        assert!(ao.toggle_cycle(t + Duration::from_secs(20)).is_empty());
+        assert!(ao.update(t + Duration::from_secs(29), None).is_empty());
+        assert_eq!(ao.step(t + Duration::from_secs(29), true), [(a, false), (b, true)]);
+        assert!(
+            ao.update(t + Duration::from_secs(30), Some(&[b])).is_empty(),
+            "manual selection restarts the timer"
+        );
+        assert!(ao.update(t + Duration::from_secs(38), None).is_empty());
+        assert_eq!(ao.update(t + Duration::from_secs(39), None), [(b, false), (a, true)]);
+        assert!(
+            ao.update(t + Duration::from_secs(39), Some(&[a])).is_empty(),
+            "echoes do not cycle again"
+        );
+    }
+
+    #[test]
+    fn tui_ao_quick_timer_survives_inventory_refresh_without_changing_saved_options() {
+        let mut inv = inventory();
+        inv.folders.get_mut(&Uuid::from_u128(5)).expect("state").name = "Standing:CY".into();
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inv).0);
+        let t = Instant::now();
+        let a = Uuid::from_u128(201);
+        let b = Uuid::from_u128(200);
+        ao.update(t, Some(&[State::Standing.motion()]));
+        ao.update(t, Some(&[b]));
+        ao.toggle_cycle(t);
+        ao.toggle_cycle(t);
+        assert_eq!(ao.cycle().expect("cycle").seconds, 30.0);
+        ao.set_sets(discover(&inv).0);
+        assert_eq!(ao.cycle().expect("session override").seconds, 30.0);
+        assert_eq!(discover(&inv).0[0].states[&State::Standing].cycle.seconds, 0.0);
+        assert!(ao.update(t + Duration::from_secs(29), None).is_empty());
+        assert_eq!(ao.update(t + Duration::from_secs(30), None), [(b, false), (a, true)]);
+    }
+
+    #[test]
+    fn tui_ao_holds_suppressed_stand_until_movement_and_restores_when_disabled() {
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inventory()).0);
+        let t = Instant::now();
+        let stand = Uuid::from_u128(201);
+        ao.update(t, Some(&[State::Standing.motion()]));
+        // A stop echo may precede the override's start echo.
+        assert!(ao.update(t, Some(&[])).is_empty());
+        assert_eq!(ao.state, Some(State::Standing));
+        assert_eq!(ao.status().expect("set").1, "-");
+        assert!(ao.update(t, Some(&[stand])).is_empty());
+        assert_eq!(ao.status().expect("set").1, "Stand A");
+        assert_eq!(ao.toggle(t), vec![(stand, false), (State::Standing.motion(), true)]);
+        assert!(ao.update(t, Some(&[State::Standing.motion()])).is_empty());
+        ao.toggle(t);
+        assert_eq!(ao.update(t, Some(&[State::Walking.motion()])), vec![(stand, false)]);
+        assert!(ao.toggle(t).is_empty(), "walking must not restart a stock stand");
+    }
+
+    #[test]
+    fn tui_ao_bounds_unconfirmed_starts_and_reasserts_after_region_change() {
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inventory()).0);
+        let t = Instant::now();
+        let stand = Uuid::from_u128(201);
+        ao.update(t, Some(&[State::Standing.motion()]));
+        for seconds in 1..=9 {
+            let changes = ao.update(t + Duration::from_secs(seconds), None);
+            assert_eq!(
+                changes,
+                if [2, 4, 6].contains(&seconds) {
+                    vec![(stand, true)]
+                } else {
+                    vec![]
+                }
+            );
+        }
+        ao.update(t + Duration::from_secs(9), Some(&[stand]));
+        assert!(ao.update(t + Duration::from_secs(9), Some(&[])).is_empty());
+        ao.region_changed();
+        assert!(ao.update(t + Duration::from_secs(9), None).is_empty());
+        assert_eq!(
+            ao.update(t + Duration::from_secs(9), Some(&[State::Standing.motion()])),
+            vec![(State::Standing.motion(), false), (stand, true)]
+        );
+    }
+
+    #[test]
+    fn tui_ao_does_not_hold_a_stand_over_furniture_without_stock_sit_signals() {
+        let mut ao = Ao::new(true);
+        ao.set_sets(discover(&inventory()).0);
+        let t = Instant::now();
+        let stand = Uuid::from_u128(201);
+        let sit = Uuid::from_u128(202);
+        ao.update(t, Some(&[State::Standing.motion()]));
+        ao.on_object = true;
+        assert_eq!(ao.update(t, Some(&[stand])), vec![(stand, false)]);
+        assert!(ao.update(t, Some(&[sit])).is_empty());
+        ao.on_object = false;
+        assert_eq!(
+            ao.update(t, Some(&[State::Standing.motion()])),
+            vec![(State::Standing.motion(), false), (stand, true)]
+        );
     }
 }

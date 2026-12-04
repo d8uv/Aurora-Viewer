@@ -2,7 +2,9 @@
 //! Fits an 80x24 pane: the buffer rail folds away under 100 columns and the
 //! sidebar takes at most half the width.
 
-use crate::app::{App, Focus, Mode, Overlay, Row, Tab};
+use crate::app::{
+    App, Focus, Mode, Overlay, PAY_QUICK_AMOUNTS, PayField, PayOverlay, PayStage, Row, Tab, format_lindens, parse_pay_amount,
+};
 use crate::dialogs::{self, Kind};
 use crate::world::{Band, BufferKind, Line as ChatLine, LineKind};
 use aurora_i18n::tr;
@@ -72,6 +74,9 @@ enum Target {
     Sidebar,
     Key(KeyCode),
     Palette(usize),
+    Balance,
+    PayQuick(i32),
+    PayField(PayField),
 }
 
 /// Hit regions from the last rendered frame, not from a guessed terminal size.
@@ -81,6 +86,7 @@ pub struct MouseMap {
     last_click: Option<(Target, Instant)>,
     overlay: Option<std::mem::Discriminant<Overlay>>,
     dialog: Option<u64>,
+    pay_stage: Option<std::mem::Discriminant<PayStage>>,
     query: String,
 }
 
@@ -94,8 +100,13 @@ impl MouseMap {
             Overlay::Dialog { id, .. } => Some(id),
             _ => None,
         };
+        let pay_stage = match &app.overlay {
+            Overlay::Pay(pay) => Some(std::mem::discriminant(&pay.stage)),
+            _ => None,
+        };
         if self.overlay != Some(std::mem::discriminant(&app.overlay))
             || self.dialog != dialog
+            || self.pay_stage != pay_stage
             || matches!(&app.overlay, Overlay::Palette { query, .. } if *query != self.query)
         {
             app.dirty = true;
@@ -215,6 +226,9 @@ impl MouseMap {
                             app.on_key(key(KeyCode::Enter), now);
                         }
                     }
+                    Target::Balance => app.request_balance(),
+                    Target::PayQuick(amount) => app.pay_set_quick_amount(amount),
+                    Target::PayField(field) => app.pay_select_field(field),
                     Target::Sidebar => {}
                 }
                 app.dirty = true;
@@ -336,6 +350,10 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         Overlay::Dialog { id, .. } => Some(id),
         _ => None,
     };
+    mouse.pay_stage = match &app.overlay {
+        Overlay::Pay(pay) => Some(std::mem::discriminant(&pay.stage)),
+        _ => None,
+    };
     if let Overlay::Palette { query, .. } = &app.overlay {
         mouse.query.clone_from(query);
     }
@@ -381,6 +399,7 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
             draw_text_overlay(frame, title, lines, *scroll, tr!("tui-notecard-hint"), mouse);
         }
         Overlay::Inspect { scroll } => draw_inspect(frame, app, *scroll, mouse),
+        Overlay::Pay(pay) => draw_pay(frame, app, pay, mouse),
         Overlay::Help => {
             let lines: Vec<Line> = tr!("tui-keys").lines().map(|l| Line::raw(l.to_owned())).collect();
             draw_text_overlay(frame, tr!("tui-help-title"), lines, 0, tr!("tui-close-hint"), mouse);
@@ -420,13 +439,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
         Style::new().fg(MUTED).bg(BAR),
     ));
 
-    if let Some((set, anim)) = app.ao.status().filter(|_| app.ao.enabled) {
-        left.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
-        left.push(Span::styled(
-            tr!("tui-status-ao", set = set, anim = anim),
-            Style::new().fg(TEAL).bg(BAR),
-        ));
-    }
+    left.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
+    left.push(Span::styled(
+        if app.ao.enabled {
+            tr!("tui-status-ao-on")
+        } else {
+            tr!("tui-status-ao-off")
+        },
+        Style::new().fg(if app.ao.enabled { TEAL } else { MUTED }).bg(BAR),
+    ));
     if app.rlva.active() {
         left.push(Span::styled("  ", Style::new().bg(BAR)));
         left.push(Span::styled(
@@ -457,12 +478,34 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
         }
     }
 
-    let mut right = vec![
-        Span::styled(" ", Style::new().bg(BAR)),
-        Span::styled(crate::world::clock(), Style::new().fg(INK).bg(BAR)),
-        Span::styled(" SLT", Style::new().fg(MUTED_DIM).bg(BAR)),
-        Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)),
-    ];
+    let mut right = vec![Span::styled(" ", Style::new().bg(BAR))];
+    let mut balance_span_w = 0u16;
+    if let Some(balance) = app.balance {
+        let start_w = Line::from(right.clone()).width() as u16;
+        right.push(Span::styled(
+            format!("{} ", aurora_i18n::currency()),
+            Style::new().fg(AMBER).bg(BAR).add_modifier(Modifier::BOLD),
+        ));
+        right.push(Span::styled(
+            aurora_i18n::integer(i64::from(balance.max(0))),
+            Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD),
+        ));
+        if let Some((delta, _)) = app.balance_change
+            && delta != 0
+        {
+            let (sign, color) = if delta > 0 { ("+", SUCCESS) } else { ("-", DANGER) };
+            let mag = aurora_i18n::integer(i64::from(delta).abs());
+            right.push(Span::styled(
+                format!(" {sign}{mag}"),
+                Style::new().fg(color).bg(BAR).add_modifier(Modifier::BOLD),
+            ));
+        }
+        balance_span_w = (Line::from(right.clone()).width() as u16).saturating_sub(start_w);
+        right.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
+    }
+    right.push(Span::styled(crate::world::clock(), Style::new().fg(INK).bg(BAR)));
+    right.push(Span::styled(" SLT", Style::new().fg(MUTED_DIM).bg(BAR)));
+    right.push(Span::styled(" │ ", Style::new().fg(BORDER).bg(BAR)));
     if app.offline {
         right.push(Span::styled(
             format!("● {} ", tr!("tui-status-offline")),
@@ -487,6 +530,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
         let right_area = Rect::new(area.right() - right_w, area.y, right_w, 1);
         frame.render_widget(Paragraph::new(Line::from(left)).style(bar_style), left_area);
         frame.render_widget(Paragraph::new(right_line).style(bar_style), right_area);
+        if balance_span_w > 0 {
+            let bx = right_area.x.saturating_add(1);
+            let avail = right_area.right().saturating_sub(bx);
+            if avail > 0 {
+                mouse.add(Rect::new(bx, right_area.y, balance_span_w.min(avail), 1), Target::Balance);
+            }
+        }
         if let Some(rect) = dialog_rect {
             let clipped = rect.intersection(left_area);
             if clipped.width > 0 {
@@ -961,7 +1011,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(if app.tab == Tab::Go { 5 } else { 4 }),
     ])
     .areas(inner);
 
@@ -1066,19 +1116,26 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
 
     let [act_rule, act_body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(actions_area);
     draw_rule(frame, act_rule, BORDER);
-    draw_key_actions(
-        frame,
-        inset_horizontal(act_body, 1),
-        mouse,
-        focused,
+    let actions: &[(&str, &str, KeyCode)] = if app.tab == Tab::Go {
+        &[
+            ("↵", tr!("tui-action-open"), KeyCode::Enter),
+            ("A", tr!("tui-kind-ao"), KeyCode::Char('A')),
+            ("S", tr!("tui-ao-sits"), KeyCode::Char('S')),
+            ("C", tr!("ao-cycle"), KeyCode::Char('C')),
+            ("N", tr!("tui-ao-previous"), KeyCode::Char('N')),
+            ("n", tr!("tui-ao-next"), KeyCode::Char('n')),
+        ]
+    } else {
         &[
             ("↵", tr!("tui-action-open"), KeyCode::Enter),
             ("p", tr!("tui-tab-inspect"), KeyCode::Char('p')),
             ("m", tr!("tui-action-im"), KeyCode::Char('m')),
+            ("$", tr!("tui-action-pay"), KeyCode::Char('$')),
             ("t", tr!("tui-action-offer"), KeyCode::Char('t')),
             ("T", tr!("tui-action-request"), KeyCode::Char('T')),
-        ],
-    );
+        ]
+    };
+    draw_key_actions(frame, inset_horizontal(act_body, 1), mouse, focused, actions);
 }
 
 fn draw_key_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: bool, actions: &[(&str, &str, KeyCode)]) {
@@ -1369,16 +1426,390 @@ fn draw_inspect(frame: &mut Frame, app: &App, scroll: usize, mouse: &mut MouseMa
         frame.set_cursor_position(Position::new(body.x, body.y));
     }
     draw_rule(frame, act_rule, BORDER);
-    draw_modal_actions(
-        frame,
-        actions,
-        mouse,
-        &[
-            ("m", tr!("tui-action-im"), KeyCode::Char('m'), true),
-            ("t", tr!("tui-action-offer"), KeyCode::Char('t'), false),
-            ("T", tr!("tui-action-request"), KeyCode::Char('T'), false),
-        ],
-    );
+    let id = app.inspect.unwrap_or_else(|| app.agent());
+    let mut inspect_actions = vec![
+        ("m", tr!("tui-action-im"), KeyCode::Char('m'), true),
+        ("t", tr!("tui-action-offer"), KeyCode::Char('t'), false),
+        ("T", tr!("tui-action-request"), KeyCode::Char('T'), false),
+    ];
+    if id != app.agent() {
+        inspect_actions.push(("$", tr!("tui-action-pay"), KeyCode::Char('$'), false));
+    }
+    draw_modal_actions(frame, actions, mouse, &inspect_actions);
+}
+
+fn draw_pay(frame: &mut Frame, app: &App, pay: &PayOverlay, mouse: &mut MouseMap) {
+    let hint = match &pay.stage {
+        PayStage::Edit => tr!("tui-pay-hint"),
+        PayStage::Confirm(_) => tr!("tui-pay-confirm-hint"),
+        PayStage::Sending { .. } => tr!("tui-close-hint"),
+        PayStage::Sent { .. } | PayStage::Failed(_) => tr!("tui-pay-done-hint"),
+    };
+    let width = frame.area().width.saturating_sub(4).min(60);
+    let height: u16 = match &pay.stage {
+        PayStage::Edit => 15,
+        PayStage::Confirm(_) => 11,
+        PayStage::Sending { .. } => 8,
+        PayStage::Sent { .. } | PayStage::Failed(_) => 11,
+    }
+    .min(frame.area().height.saturating_sub(2).max(5));
+    let inner = overlay_block(frame, tr!("ui-pay-resident"), hint, width, height, mouse);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    // Recipient header line: full identity + online/nearby badge on the right.
+    let name = app.world.chat_name(pay.to);
+    let (display, user_paren, _) = split_speaker_name(&name);
+    let status_badge = if let Some(friend) = app.friends.get(pay.to) {
+        if friend.online {
+            Some(("● ", tr!("tui-friend-state-online"), SUCCESS))
+        } else {
+            Some(("○ ", tr!("tui-friend-state-offline"), MUTED_DIM))
+        }
+    } else if app.world.radar().iter().any(|n| n.id == pay.to) {
+        Some(("◎ ", tr!("tui-tab-radar"), TEAL))
+    } else {
+        None
+    };
+
+    let [header_area, header_rule, body, footer_rule, actions_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let mut recipient_spans = vec![
+        Span::styled("◈ ", Style::new().fg(VIOLET_LIGHT).bg(PANEL)),
+        Span::styled(display.to_owned(), Style::new().fg(INK).bg(PANEL).add_modifier(Modifier::BOLD)),
+    ];
+    if !user_paren.is_empty() {
+        recipient_spans.push(Span::styled(user_paren.to_owned(), Style::new().fg(MUTED).bg(PANEL)));
+    }
+    if let Some((dot, label, color)) = status_badge {
+        let badge = Line::from(vec![
+            Span::styled(dot, Style::new().fg(color).bg(PANEL)),
+            Span::styled(label, Style::new().fg(if color == MUTED_DIM { MUTED_DIM } else { MUTED }).bg(PANEL)),
+        ]);
+        let badge_w = badge.width() as u16;
+        if header_area.width > badge_w.saturating_add(12) {
+            let [left_h, right_h] = Layout::horizontal([Constraint::Min(10), Constraint::Length(badge_w)]).areas(header_area);
+            frame.render_widget(Paragraph::new(Line::from(recipient_spans)).style(Style::new().bg(PANEL)), left_h);
+            frame.render_widget(Paragraph::new(badge).style(Style::new().bg(PANEL)), right_h);
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(recipient_spans)).style(Style::new().bg(PANEL)),
+                header_area,
+            );
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(recipient_spans)).style(Style::new().bg(PANEL)),
+            header_area,
+        );
+    }
+    draw_rule(frame, header_rule, BORDER);
+    draw_rule(frame, footer_rule, BORDER);
+
+    match &pay.stage {
+        PayStage::Edit => {
+            let can_im = app.rlva.can_im(pay.to);
+            let parsed = parse_pay_amount(&pay.amount);
+            let affordable = parsed.is_some_and(|a| app.balance.is_some_and(|b| b >= a));
+
+            let [amt_lbl, amt_field, chips_area, _gap, msg_lbl, msg_field, summary_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(body);
+
+            let amt_focused = pay.field == PayField::Amount;
+            let msg_focused = pay.field == PayField::Message && can_im;
+
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    tr!("ui-pay-terminal-amount"),
+                    Style::new()
+                        .fg(if amt_focused { VIOLET_PALE } else { MUTED })
+                        .add_modifier(if amt_focused { Modifier::BOLD } else { Modifier::empty() }),
+                ))
+                .style(Style::new().bg(PANEL)),
+                amt_lbl,
+            );
+
+            let field_style = Style::new().bg(FIELD).fg(INK);
+            let amt_prefix = format!(" {} ❯ ", aurora_i18n::currency());
+            let amt_prefix_w = Span::raw(&amt_prefix).width() as u16;
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        amt_prefix,
+                        Style::new()
+                            .fg(if amt_focused { AMBER } else { MUTED_DIM })
+                            .bg(FIELD)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(pay.amount.clone(), field_style.add_modifier(Modifier::BOLD)),
+                ]))
+                .style(field_style),
+                amt_field,
+            );
+            mouse.add(amt_field, Target::PayField(PayField::Amount));
+
+            // Clickable quick-amount chips: L$ 1, L$ 5, L$ 10, L$ 20.
+            let mut chip_x = chips_area.x;
+            for quick in PAY_QUICK_AMOUNTS {
+                let selected = parsed == Some(quick);
+                let label = format!(" {} ", format_lindens(quick));
+                let w = Span::raw(&label).width() as u16;
+                let avail = chips_area.right().saturating_sub(chip_x);
+                if avail == 0 || chips_area.height == 0 {
+                    break;
+                }
+                let rect = Rect::new(chip_x, chips_area.y, w.min(avail), 1);
+                let chip_style = if selected {
+                    Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(INK).bg(RAISED)
+                };
+                frame.render_widget(Paragraph::new(Span::styled(label, chip_style)), rect);
+                mouse.add(rect, Target::PayQuick(quick));
+                chip_x = chip_x.saturating_add(w).saturating_add(1);
+            }
+
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    tr!("ui-pay-classic-message"),
+                    Style::new()
+                        .fg(if msg_focused { VIOLET_PALE } else { MUTED })
+                        .add_modifier(if msg_focused { Modifier::BOLD } else { Modifier::empty() }),
+                ))
+                .style(Style::new().bg(PANEL)),
+                msg_lbl,
+            );
+
+            let msg_prefix = " ❯ ";
+            let msg_prefix_w = Span::raw(msg_prefix).width() as u16;
+            if can_im {
+                let msg_span = if pay.message.is_empty() && !msg_focused {
+                    Span::styled(tr!("ui-pay-message-hint"), Style::new().fg(MUTED_DIM).bg(FIELD))
+                } else {
+                    Span::styled(pay.message.clone(), field_style)
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            msg_prefix,
+                            Style::new()
+                                .fg(if msg_focused { VIOLET_LIGHT } else { MUTED_DIM })
+                                .bg(FIELD)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        msg_span,
+                    ]))
+                    .style(field_style),
+                    msg_field,
+                );
+                mouse.add(msg_field, Target::PayField(PayField::Message));
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        format!(" {}", tr!("tui-pay-message-blocked")),
+                        Style::new().fg(WARN).bg(FIELD),
+                    ))
+                    .style(Style::new().bg(FIELD)),
+                    msg_field,
+                );
+            }
+
+            // Place terminal cursor on the active input field.
+            if amt_focused && amt_field.width > 0 && amt_field.height > 0 {
+                let cx = amt_field
+                    .x
+                    .saturating_add(amt_prefix_w)
+                    .saturating_add(Span::raw(&pay.amount).width() as u16)
+                    .min(amt_field.right().saturating_sub(1));
+                frame.set_cursor_position(Position::new(cx, amt_field.y));
+            } else if msg_focused && msg_field.width > 0 && msg_field.height > 0 {
+                let cx = msg_field
+                    .x
+                    .saturating_add(msg_prefix_w)
+                    .saturating_add(Span::raw(&pay.message).width() as u16)
+                    .min(msg_field.right().saturating_sub(1));
+                frame.set_cursor_position(Position::new(cx, msg_field.y));
+            }
+
+            // Balance & after-payment summary.
+            let summary_line = match (app.balance, parsed) {
+                (Some(bal), Some(amt)) if bal >= amt => Line::from(vec![
+                    Span::styled(format!("{} ", tr!("ui-pay-balance")), Style::new().fg(MUTED).bg(PANEL)),
+                    Span::styled(format_lindens(bal), Style::new().fg(INK).bg(PANEL).add_modifier(Modifier::BOLD)),
+                    Span::styled("  →  ", Style::new().fg(MUTED_DIM).bg(PANEL)),
+                    Span::styled(format!("{} ", tr!("ui-pay-after")), Style::new().fg(MUTED).bg(PANEL)),
+                    Span::styled(
+                        format_lindens(bal - amt),
+                        Style::new().fg(TEAL).bg(PANEL).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                (Some(bal), Some(amt)) => {
+                    let missing = format_lindens(amt - bal);
+                    Line::from(vec![
+                        Span::styled(format!("{} ", tr!("ui-pay-balance")), Style::new().fg(MUTED).bg(PANEL)),
+                        Span::styled(format_lindens(bal), Style::new().fg(INK).bg(PANEL).add_modifier(Modifier::BOLD)),
+                        Span::styled("  ·  ", Style::new().fg(BORDER).bg(PANEL)),
+                        Span::styled(
+                            tr!("ui-pay-missing", amount = missing),
+                            Style::new().fg(DANGER).bg(PANEL).add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                }
+                (Some(bal), None) => Line::from(vec![
+                    Span::styled(format!("{} ", tr!("ui-pay-balance")), Style::new().fg(MUTED).bg(PANEL)),
+                    Span::styled(format_lindens(bal), Style::new().fg(INK).bg(PANEL).add_modifier(Modifier::BOLD)),
+                ]),
+                (None, _) => Line::from(vec![Span::styled(
+                    tr!("common-insufficient-or-unknown-balance"),
+                    Style::new().fg(WARN).bg(PANEL),
+                )]),
+            };
+            frame.render_widget(
+                Paragraph::new(summary_line)
+                    .style(Style::new().bg(PANEL))
+                    .wrap(Wrap { trim: false }),
+                summary_area,
+            );
+
+            let pay_label = match parsed {
+                Some(amt) => tr!("ui-pay-amount", amount = format_lindens(amt)),
+                None => tr!("tui-action-pay").to_owned(),
+            };
+            draw_modal_actions(
+                frame,
+                actions_area,
+                mouse,
+                &[
+                    ("↵", pay_label.as_str(), KeyCode::Enter, affordable),
+                    ("Esc", tr!("common-cancel"), KeyCode::Esc, false),
+                ],
+            );
+        }
+        PayStage::Confirm(amount) => {
+            let formatted = format_lindens(*amount);
+            let mut lines = vec![
+                Line::raw(""),
+                Line::styled(
+                    tr!("ui-pay-confirm", amount = formatted.clone(), name = display.to_owned()),
+                    Style::new().fg(INK).bg(PANEL).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let trimmed = pay.message.trim();
+            if !trimmed.is_empty() && app.rlva.can_im(pay.to) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", tr!("ui-pay-classic-message")), Style::new().fg(MUTED_DIM).bg(PANEL)),
+                    Span::styled(trimmed.to_owned(), Style::new().fg(MUTED).bg(PANEL)),
+                ]));
+            }
+            if let Some(bal) = app.balance {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", tr!("ui-pay-balance")), Style::new().fg(MUTED).bg(PANEL)),
+                    Span::styled(format_lindens(bal), Style::new().fg(INK).bg(PANEL)),
+                    Span::styled("  →  ", Style::new().fg(MUTED_DIM).bg(PANEL)),
+                    Span::styled(
+                        format_lindens(bal.saturating_sub(*amount)),
+                        Style::new().fg(TEAL).bg(PANEL).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+            frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)).wrap(Wrap { trim: false }), body);
+            let pay_label = tr!("ui-pay-amount", amount = formatted);
+            draw_modal_actions(
+                frame,
+                actions_area,
+                mouse,
+                &[
+                    ("y", pay_label.as_str(), KeyCode::Char('y'), true),
+                    ("n", tr!("common-cancel"), KeyCode::Char('n'), false),
+                ],
+            );
+        }
+        PayStage::Sending { amount, .. } => {
+            let lines = vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("⋯ ", Style::new().fg(VIOLET_LIGHT).bg(PANEL).add_modifier(Modifier::BOLD)),
+                    Span::styled(tr!("ui-pay-sending"), Style::new().fg(INK).bg(PANEL)),
+                ]),
+                Line::styled(format!("  {}", format_lindens(*amount)), Style::new().fg(AMBER).bg(PANEL)),
+            ];
+            frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)).wrap(Wrap { trim: false }), body);
+            draw_modal_actions(frame, actions_area, mouse, &[("Esc", tr!("common-close"), KeyCode::Esc, false)]);
+        }
+        PayStage::Sent { amount, balance } => {
+            let mut lines = vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("✓ ", Style::new().fg(SUCCESS).bg(PANEL).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        tr!("ui-pay-sent", amount = format_lindens(*amount), name = display.to_owned()),
+                        Style::new().fg(SUCCESS).bg(PANEL).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+            ];
+            let trimmed = pay.message.trim();
+            if !trimmed.is_empty() && app.rlva.can_im(pay.to) {
+                lines.push(Line::styled(format!("  {trimmed}"), Style::new().fg(MUTED).bg(PANEL)));
+            }
+            if let Some(bal) = balance.or(app.balance) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    tr!("ui-pay-new-balance", amount = format_lindens(bal)),
+                    Style::new().fg(TEAL).bg(PANEL).add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)).wrap(Wrap { trim: false }), body);
+            draw_modal_actions(
+                frame,
+                actions_area,
+                mouse,
+                &[
+                    ("a", tr!("ui-pay-again"), KeyCode::Char('a'), false),
+                    ("↵", tr!("common-close"), KeyCode::Enter, true),
+                ],
+            );
+        }
+        PayStage::Failed(reason) => {
+            let mut lines = vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("✕ ", Style::new().fg(DANGER).bg(PANEL).add_modifier(Modifier::BOLD)),
+                    Span::styled(tr!("ui-pay-failed"), Style::new().fg(DANGER).bg(PANEL).add_modifier(Modifier::BOLD)),
+                ]),
+            ];
+            if !reason.is_empty() && reason != tr!("ui-pay-failed") {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(reason.clone(), Style::new().fg(MUTED).bg(PANEL)));
+            }
+            frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)).wrap(Wrap { trim: false }), body);
+            draw_modal_actions(
+                frame,
+                actions_area,
+                mouse,
+                &[
+                    ("a", tr!("ui-pay-again"), KeyCode::Char('a'), false),
+                    ("Esc", tr!("common-close"), KeyCode::Esc, true),
+                ],
+            );
+        }
+    }
 }
 
 fn go_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<Line<'static>>, Option<usize>) {
@@ -1429,6 +1860,19 @@ fn go_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<
         tr!("tui-ao-state", enabled = on_off(app.ao.enabled), sits = on_off(app.ao.sits)),
         Style::new().fg(MUTED),
     ));
+    if let Some((set, anim)) = app.ao.status() {
+        lines.push(Line::styled(tr!("tui-status-ao", set = set, anim = anim), Style::new().fg(TEAL)));
+    }
+    if let Some(cycle) = app.ao.cycle() {
+        let mode = if !cycle.cycle {
+            tr!("ao-cycle-off").to_owned()
+        } else if cycle.seconds > 0.0 {
+            tr!("ao-switches-every", time = tr!("ao-stop-seconds", count = f64::from(cycle.seconds)))
+        } else {
+            tr!("tui-ao-cycle-entry").to_owned()
+        };
+        lines.push(Line::styled(tr!("tui-ao-cycle-status", mode = mode), Style::new().fg(MUTED)));
+    }
     if app.ao.sets.is_empty() {
         lines.push(Line::styled(tr!("tui-ao-none"), dim()));
     }
@@ -2037,6 +2481,93 @@ mod tests {
     }
 
     #[test]
+    fn tui_go_shows_ao_details_and_clickable_controls_but_header_stays_compact() {
+        use crate::ao::{Cycle, Set, Slot, State};
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        let mut app = app();
+        let now = Instant::now();
+        let animation = Uuid::from_u128(100);
+        app.ao.enabled = true;
+        app.ao.set_sets(vec![Set {
+            id: Uuid::from_u128(10),
+            name: "Test AO".into(),
+            sits: true,
+            default: true,
+            states: HashMap::from([(
+                State::Standing,
+                Slot {
+                    cycle: Cycle::parse(&["CY"]),
+                    anims: vec![("Stand A".into(), animation), ("Stand B".into(), Uuid::from_u128(101))],
+                },
+            )]),
+        }]);
+        app.ao.update(now, Some(&[State::Standing.motion()]));
+        app.ao.update(now, Some(&[Uuid::from_u128(101)]));
+        app.tab = Tab::Go;
+        app.sidebar = true;
+        app.focus = Focus::Sidebar;
+        app.mode = Mode::Normal;
+        for (width, height) in [(80, 24), (120, 40)] {
+            let text = screen(width, height, &app);
+            let header = text.lines().next().expect("header");
+            assert!(header.contains(tr!("tui-status-ao-on")), "{text}");
+            assert!(!header.contains("Test AO") && !header.contains("Stand B"), "{text}");
+            assert!(text.contains("Stand B") && text.contains(tr!("tui-ao-cycle-entry")), "{text}");
+            let mut mouse = MouseMap::default();
+            render_mouse(&app, &mut mouse, width, height);
+            for key in ['A', 'S', 'C', 'N', 'n'] {
+                assert!(
+                    mouse.targets.iter().any(|(_, target)| *target == Target::Key(KeyCode::Char(key))),
+                    "{key}: {text}"
+                );
+            }
+        }
+        let mut mouse = MouseMap::default();
+        render_mouse(&app, &mut mouse, 120, 40);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('A')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(!app.ao.enabled);
+        assert!(
+            screen(120, 40, &app)
+                .lines()
+                .next()
+                .expect("header")
+                .contains(tr!("tui-status-ao-off"))
+        );
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('S')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(!app.ao.sits);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('C')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(!app.ao.cycle().expect("cycle").cycle);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('C')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.ao.cycle().expect("cycle").seconds, 30.0);
+    }
+
+    #[test]
     fn tui_renders_small_and_large_panes() {
         let now = std::time::Instant::now();
         let login = crate::login::offline();
@@ -2070,5 +2601,91 @@ mod tests {
         for (width, height) in [(1, 1), (20, 8), (80, 24), (120, 40)] {
             render_mouse(&app, &mut MouseMap::default(), width, height);
         }
+    }
+
+    #[test]
+    fn tui_header_balance_and_pay_modal_render_and_respond_to_mouse() {
+        let mut app = app();
+        let now = Instant::now();
+        let friend = uuid::Uuid::from_u128(91);
+        app.friends.form(friend);
+        app.friends.set_online(&[friend], true);
+        app.world.set_legacy_name(friend, "Alice", "Resident");
+        app.on_net(aurora_net::NetEvent::Balance(1250), now);
+        app.on_net(aurora_net::NetEvent::Balance(1300), now);
+        app.tab = Tab::Friends;
+        app.sidebar = true;
+        app.focus = Focus::Sidebar;
+        app.mode = Mode::Normal;
+        app.pick = Some(Row::Friend(friend));
+
+        let text = screen(120, 30, &app);
+        let header = text.lines().next().expect("header");
+        assert!(header.contains("L$ 1,300"), "{header}");
+        assert!(header.contains("+50"), "{header}");
+        assert!(header.contains("SLT"), "{header}");
+
+        // Clicking the header balance requests an update; clicking `$ Pay` opens the modal.
+        let mut mouse = MouseMap::default();
+        render_mouse(&app, &mut mouse, 120, 30);
+        app.out.clear();
+        mouse_event(&mut mouse, &mut app, Target::Balance, MouseEventKind::Down(MouseButton::Left), now);
+        assert!(app.out.iter().any(|c| matches!(c, aurora_net::NetCommand::RequestBalance)));
+
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('$')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(matches!(app.overlay, Overlay::Pay(_)));
+
+        // Click a quick-amount chip, verify preview, then confirm and verify receipt rendering.
+        render_mouse(&app, &mut mouse, 100, 30);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::PayQuick(10),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        let modal = screen(100, 30, &app);
+        assert!(modal.contains("Alice"), "{modal}");
+        assert!(modal.contains("L$ 1,300"), "{modal}");
+        assert!(modal.contains("L$ 1,290"), "{modal}");
+        for (width, height) in [(1, 1), (20, 8), (80, 24), (120, 40)] {
+            render_mouse(&app, &mut MouseMap::default(), width, height);
+        }
+
+        render_mouse(&app, &mut mouse, 100, 30);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Enter),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        let confirm = screen(100, 30, &app);
+        assert!(
+            confirm.contains(&tr!("ui-pay-confirm", amount = "L$ 10", name = "Alice")),
+            "{confirm}"
+        );
+
+        render_mouse(&app, &mut mouse, 100, 30);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('y')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        let sending = screen(100, 30, &app);
+        assert!(sending.contains(tr!("ui-pay-sending")), "{sending}");
+
+        app.on_net(aurora_net::NetEvent::Balance(1290), now);
+        let sent = screen(100, 30, &app);
+        assert!(sent.contains(&tr!("ui-pay-sent", amount = "L$ 10", name = "Alice")), "{sent}");
+        assert!(sent.contains(&tr!("ui-pay-new-balance", amount = "L$ 1,290")), "{sent}");
     }
 }

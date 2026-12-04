@@ -8,6 +8,7 @@ tui-action-open = 開く
 tui-action-im = ＩＭ
 tui-action-offer = ＴＰを送る
 tui-action-request = ＴＰを依頼
+tui-action-pay = 支払う
 tui-action-send = 送信
 tui-yes = はい
 tui-no = いいえ
@@ -35,8 +36,8 @@ tui-keys =
       Enter 送信    Esc ノーマル    Up/Down 履歴    PageUp/PageDown スクロール
       /w ささやく  /s 叫ぶ  /me または : エモート  /N チャンネル  // 前回のチャンネル
       /tp SLurl  /home  /sit 名前  /stand  /groundsit  /im 名前
-      ＩＭ内で /tprequest と /tpoffer  /group 名前  /outfit 名前
-      /afk  /close  /quit  /help
+      ＩＭ内で /tprequest と /tpoffer  /pay [名前] [金額]  /balance
+      /group 名前  /outfit 名前  /afk  /close  /quit  /help
       Ctrl+Space パレット（アウトフィット、ランドマーク、ノートカード、ＡＯ、会話）
     ノーマルモード
       i または Enter 入力    1-9 会話    [ ] 前／次    Tab 未読
@@ -44,8 +45,9 @@ tui-keys =
       r レーダー    p プロフィール    f フレンド    a 移動：座る、テレポート、ＡＯ
       s サイドバーの表示／非表示
       サイドバー内：j/k g/G 選択、h/l タブ、Enter 行を実行、
-      m ＩＭ、t テレポートを送る、T テレポートを依頼
-      n/N 次／前の立ちポーズ    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
+      m ＩＭ、$ Ｌ＄を支払う、t テレポートを送る、T テレポートを依頼
+      n/N 次／前のアニメーション    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
+      C 自動切替のオン／オフ（モードと操作は「移動」に表示）
       o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
     Ctrl+C を２回：ログアウトして終了
     マウス
@@ -58,6 +60,13 @@ tui-quit-confirm = もう一度 Ctrl+C を押すとログアウトして終了�
 tui-logging-out = ログアウトしています…
 tui-disconnected = 切断されました：{ $reason }
 tui-status-ao = ＡＯ：{ $set } ▸ { $anim }
+tui-status-ao-on = ＡＯ：オン
+tui-status-ao-off = ＡＯ：オフ
+tui-ao-cycle-status = 切替：{ $mode }
+tui-ao-cycle-entry = 状態の開始時
+tui-ao-sits = 座り
+tui-ao-previous = 前へ
+tui-ao-next = 次へ
 tui-status-afk = 離席中
 tui-status-offline = オフライン
 tui-status-dialogs = ダイアログ{ $count }件
@@ -123,7 +132,14 @@ tui-textbox-hint = Enter で送信、Esc で後回し
 tui-prompt-hint = y はい、n いいえ、x 無視、Esc で後回し
 tui-tab-radar = レーダー
 tui-tab-inspect = プロフィール
-tui-inspect-hint = j/k スクロール、m ＩＭ、t ＴＰを送る、T ＴＰを頼む、Esc 閉じる
+tui-inspect-hint = j/k スクロール、m ＩＭ、$ 支払う、t ＴＰを送る、T ＴＰを頼む、Esc 閉じる
+tui-pay-hint = Tab 欄を切替、Enter 次へ、Esc キャンセル
+tui-pay-confirm-hint = y または Enter 確定、n または Esc 戻る
+tui-pay-done-hint = a もう一度支払う、Enter または Esc 閉じる
+tui-pay-message-blocked = ＲＬＶａ（@sendim）により制限されています。
+tui-usage-pay = 使い方：/pay 名前 [金額]、またはＩＭ内で /pay [金額]
+tui-balance-current = 残高：{ $amount }
+tui-balance-unknown = 残高が不明です。更新を要求しています…
 tui-band-whisper = ささやき（１０ｍ）
 tui-band-say = 会話（２０ｍ）
 tui-band-shout = 叫び（１００ｍ）

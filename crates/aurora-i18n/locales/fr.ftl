@@ -8,6 +8,7 @@ tui-action-open = Ouvrir
 tui-action-im = IM
 tui-action-offer = Proposer TP
 tui-action-request = Demander TP
+tui-action-pay = Payer
 tui-action-send = Envoyer
 tui-yes = Oui
 tui-no = Non
@@ -35,8 +36,8 @@ tui-keys =
       Entrée envoie    Échap NORMAL    Haut/Bas historique    PageUp/PageDown défile
       /w chuchoter  /s crier  /me ou : émote  /N canal  // dernier canal
       /tp SLurl  /home  /sit nom  /stand  /groundsit  /im nom
-      /tprequest et /tpoffer dans un IM  /group nom  /outfit nom
-      /afk  /close  /quit  /help
+      /tprequest et /tpoffer dans un IM  /pay [nom] [montant]  /balance
+      /group nom  /outfit nom  /afk  /close  /quit  /help
       Ctrl+Espace palette (tenues, repères, notes, AO, discussions)
     NORMAL
       i ou Entrée INSERTION    1-9 discussion    [ ] précédente/suivante    Tab non lue
@@ -44,8 +45,9 @@ tui-keys =
       r radar    p profil    f amis    a aller : s’asseoir, se téléporter, AO
       s affiche ou masque le panneau
       dans le panneau : j/k g/G choisit, h/l onglet, Entrée agit sur la ligne,
-      m IM, t propose une téléportation, T demande une téléportation
-      n/N pose debout suivante/précédente    A AO oui/non    S AO assis oui/non
+      m IM, $ payer en L$, t propose une téléportation, T demande une téléportation
+      n/N animation suivante/précédente    A AO oui/non    S AO assis oui/non
+      C active/désactive le cycle automatique (mode et commandes dans Aller)
       o tenues    d dialogues    x se lever    z absent    ? aide
     Ctrl+C deux fois : se déconnecter et quitter
     SOURIS
@@ -58,6 +60,13 @@ tui-quit-confirm = Appuyez de nouveau sur Ctrl+C pour vous déconnecter et quitt
 tui-logging-out = Déconnexion…
 tui-disconnected = Déconnecté : { $reason }
 tui-status-ao = AO : { $set } ▸ { $anim }
+tui-status-ao-on = AO : activé
+tui-status-ao-off = AO : désactivé
+tui-ao-cycle-status = Cycle : { $mode }
+tui-ao-cycle-entry = Au changement d’état
+tui-ao-sits = Assis
+tui-ao-previous = Précédente
+tui-ao-next = Suivante
 tui-status-afk = ABSENT
 tui-status-offline = HORS LIGNE
 tui-status-dialogs = { $count ->
@@ -132,7 +141,14 @@ tui-textbox-hint = Entrée envoie, Échap le garde pour plus tard
 tui-prompt-hint = y oui, n non, x ignore, Échap le garde pour plus tard
 tui-tab-radar = Radar
 tui-tab-inspect = Profil
-tui-inspect-hint = j/k défile, m IM, t propose TP, T demande TP, Échap ferme
+tui-inspect-hint = j/k défile, m IM, $ payer, t propose TP, T demande TP, Échap ferme
+tui-pay-hint = Tab change de champ, Entrée continue, Échap annule
+tui-pay-confirm-hint = y ou Entrée confirme, n ou Échap retour
+tui-pay-done-hint = a payer encore, Entrée ou Échap ferme
+tui-pay-message-blocked = Bloqué par RLVa (@sendim).
+tui-usage-pay = Utilisation : /pay nom [montant], ou /pay [montant] dans un IM
+tui-balance-current = Solde : { $amount }
+tui-balance-unknown = Solde inconnu : actualisation demandée…
 tui-band-whisper = Chuchoter (10 m)
 tui-band-say = Dire (20 m)
 tui-band-shout = Crier (100 m)

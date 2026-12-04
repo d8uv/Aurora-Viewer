@@ -8,6 +8,7 @@ tui-action-open = Open
 tui-action-im = IM
 tui-action-offer = Offer TP
 tui-action-request = Request TP
+tui-action-pay = Pay
 tui-action-send = Send
 tui-yes = Yes
 tui-no = No
@@ -35,8 +36,8 @@ tui-keys =
       Enter send    Esc NORMAL    Up/Down history    PageUp/PageDown scroll
       /w whisper  /s shout  /me or : emote  /N channel  // last channel
       /tp SLurl  /home  /sit name  /stand  /groundsit  /im name
-      /tprequest and /tpoffer in an IM  /group name  /outfit name
-      /afk  /close  /quit  /help
+      /tprequest and /tpoffer in an IM  /pay [name] [amount]  /balance
+      /group name  /outfit name  /afk  /close  /quit  /help
       Ctrl+Space palette (outfits, landmarks, notecards, AO, buffers)
     NORMAL
       i or Enter INSERT    1-9 buffer    [ ] previous/next    Tab unread
@@ -44,8 +45,9 @@ tui-keys =
       r radar    p inspect    f friends    a go: sit, teleport to someone, AO
       s show or hide the sidebar
       in the sidebar: j/k g/G select, h/l tab, Enter acts on the row,
-      m IM, t offer teleport, T request teleport
-      n/N next/previous stand    A AO on/off    S AO sits on/off
+      m IM, $ pay L$, t offer teleport, T request teleport
+      n/N next/previous animation    A AO on/off    S AO sits on/off
+      C toggle auto-cycle (Go shows the cycle mode and controls)
       o outfits    d dialogs    x stand up    z AFK    ? help
     Ctrl+C twice: log out and quit
     MOUSE
@@ -58,6 +60,13 @@ tui-quit-confirm = Press Ctrl+C again to log out and quit.
 tui-logging-out = Logging out…
 tui-disconnected = Disconnected: { $reason }
 tui-status-ao = AO: { $set } ▸ { $anim }
+tui-status-ao-on = AO: On
+tui-status-ao-off = AO: Off
+tui-ao-cycle-status = Cycle: { $mode }
+tui-ao-cycle-entry = On state entry
+tui-ao-sits = Sits
+tui-ao-previous = Previous
+tui-ao-next = Next
 tui-status-afk = AFK
 tui-status-offline = OFFLINE
 tui-status-dialogs = { $count ->
@@ -132,7 +141,14 @@ tui-textbox-hint = Enter sends, Esc keeps it for later
 tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
 tui-tab-radar = Radar
 tui-tab-inspect = Inspect
-tui-inspect-hint = j/k scroll, m IM, t offer TP, T request TP, Esc closes
+tui-inspect-hint = j/k scroll, m IM, $ pay, t offer TP, T request TP, Esc closes
+tui-pay-hint = Tab switch field, Enter continue, Esc cancel
+tui-pay-confirm-hint = y or Enter confirm, n or Esc back
+tui-pay-done-hint = a pay again, Enter or Esc close
+tui-pay-message-blocked = Blocked by RLVa (@sendim).
+tui-usage-pay = Usage: /pay name [amount], or /pay [amount] in an IM
+tui-balance-current = Balance: { $amount }
+tui-balance-unknown = Balance unknown: requesting an update…
 tui-band-whisper = Whisper (10 m)
 tui-band-say = Say (20 m)
 tui-band-shout = Shout (100 m)

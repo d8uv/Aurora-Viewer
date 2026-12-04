@@ -6,9 +6,9 @@ protocol crates (`aurora-net`, `aurora-msg`, `aurora-llsd`) and follows the
 same Firestorm behaviour for outfits, the AO and RLVa, without any graphics,
 texture, mesh or audio code.
 
-> **Status: not yet validated on the grid.** Everything below was built and
-> unit-tested offline; the online paths (login, outfit restore, AO, RLVa,
-> dialogs) need a human test on Agni before they are relied on.
+> **Status: alpha.** Login, outfit restore, chat, IMs, groups, the AO (stand
+> cycling included), furniture sits, RLVa, script dialogs and L$ payments have
+> been tested by hand on Agni. Expect rough edges; report what you find.
 
 ## Running
 
@@ -52,15 +52,18 @@ configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
 - `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
 - `r` radar · `p` inspect popup · `f` friends · `a` go · `s` show/hide the sidebar
 - In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
-  row, `p` inspect, `m` IM, `t` offer teleport, `T` request a teleport
-- `n`/`N` next/previous stand · `A` AO on/off · `S` AO sits on/off
+  row, `p` inspect, `m` IM, `$` pay L$, `t` offer teleport, `T` request a teleport
+- `n`/`N` next/previous animation · `A` AO on/off · `S` AO sits on/off
+- `C` automatic cycling on/off (mode and controls in Go)
 - `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
 - `Ctrl+C` twice: log out and quit
 
 Slash commands: `/tp SLurl`, `/home`, `/sit name`, `/stand`, `/groundsit`,
-`/im name`, `/group name`, `/outfit name`, `/afk`, `/close`, `/quit`, `/help`.
+`/im name`, `/pay [name] [amount]`, `/balance`, `/group name`, `/outfit name`,
+`/afk`, `/close`, `/quit`, `/help`.
 In an IM, `/tprequest message` asks them to teleport you (they must be
-online, as in Firestorm) and `/tpoffer message` offers them a teleport.
+online, as in Firestorm), `/tpoffer message` offers them a teleport, and
+`/pay [amount]` opens the payment dialog for that resident.
 
 There is no walking with the arrow keys: the sidebar lists places instead,
 each one read as a single line of plain text, and the terminal cursor sits
@@ -83,7 +86,11 @@ on the selected line for screen readers.
   sit: Relax, text: …") with where they are; until the simulator sends the
   object's name the line says so. Then people within 100 m: `Enter`
   teleports 1.5 m in front of them, facing them (a parcel landing point can
-  still move you). Then the AO sets.
+  still move you). Then the AO sets, the confirmed playing animation and
+  cycle mode. The header shows only **AO: On** or **AO: Off**.
+  Go's clickable controls also work from the keyboard: `A` toggles the AO,
+  `S` toggles sit overrides, `N`/`n` select the previous/next animation,
+  and `C` toggles automatic cycling.
 
 Mouse support is enabled automatically:
 
@@ -92,8 +99,8 @@ Mouse support is enabled automatically:
   picker instead.
 - Click a sidebar row to select it; double-click or press **Open** to act.
   Selecting a seat or a person once never sits or teleports you.
-- The sidebar's **IM**, **Offer TP** and **Request TP** buttons act on the
-  selected person.
+- The sidebar's **IM**, **Pay**, **Offer TP** and **Request TP** buttons act on the
+  selected person. Click the **L$** balance in the header to refresh it.
 - Scroll over chat to read earlier messages, or over the sidebar to select
   its rows. Scroll over the left rail to switch chats.
 - Click in the composer to position the cursor, and **Send** to send.
@@ -200,7 +207,31 @@ each login. There is no plain-text fallback.
 - **Redraws:** only on network events, key presses and a 1 Hz status tick.
 - **AO:** reads `#AO` folders and ZHAO-II/Firestorm notecards, drives
   stands (with the cycle timer), walks, sits and ground sits by starting and
-  stopping animations on the simulator.
+  stopping animations on the simulator. Stock stands are suppressed while
+  overridden and restored when the AO is disabled; stock sit signals remain
+  authoritative. The status shows an animation name only after the simulator
+  lists it as playing. Unconfirmed starts get at most three retries, two seconds
+  apart, with failures logged; a region change starts a fresh reconciliation.
+  Inventory reads wait for the region's inventory capabilities, even when login
+  already supplied the folder skeleton. Failed folder reads are reported in
+  System and retried on the next region's inventory capabilities or a reconnect.
+  Folder options and the cycle cursor/timer are shared directly with the
+  desktop AO's dependency-free `ao/cycle.rs`: `CY` enables cycling, `CT`
+  supplies its interval, and `RN` randomizes selection. A `CY` folder without
+  a positive `CT` advances on state entry, not on a made-up timer. Like the
+  desktop quick control, enabling cycling without an interval arms 30 seconds.
+  Go's cycle changes last for this session and never rewrite inventory.
+- **Furniture animations:** standing up or changing seats stops animations
+  attributed to the old furniture linkset, including its child prims, without
+  stopping the avatar's own AO or worn attachments.
+- **L$ balance and payments:** the header shows your L$ balance beside the SLT
+  clock as soon as the simulator reports it, briefly flashing `+N` / `-N` when
+  it changes. Incoming payments update the balance and are recorded in System
+  (and in the payer's IM buffer when open). Press `$` on any Radar, Friends,
+  Go person or Inspect screen — or run `/pay` — to open the Pay modal with
+  quick-amount chips (`L$ 1`, `L$ 5`, `L$ 10`, `L$ 20`), live post-payment
+  balance preview, confirmation before sending, and RLVa `@pay` / `@sendim` /
+  `@recvim` enforcement.
 - **RLVa** (with `--rlva`): the chat, emote, channel, IM, teleport and sit
   restrictions and the `@sit`, `@unsit`, `@tpto`, `@redirchat` family.
   Restrictions the terminal cannot honour are refused rather than claimed.
@@ -225,10 +256,13 @@ The seams in the shared crates are small:
 - `aurora-net`: `login::set_channel` and `login::channel()`, so a client can
   name its own channel; the desktop default stays the same.
 
-`aurora-viewer` is not changed or depended on. Its AO, RLVa and outfit code
-is tied to the scene, the UI and the full `World`, so the terminal viewer
-carries compact ports of the same Firestorm rules (each file names its
-sources and their notices).
+`aurora-viewer` is not a Cargo dependency. Its pure AO cycle module is
+compiled directly by both front ends, as is its machine identity helper.
+The desktop cycle type remains re-exported from the same place; its runtime
+and quick controls delegate to the extracted code without changing behavior.
+The remaining AO, RLVa and outfit integrations depend on the scene, UI and
+full `World`, so the terminal viewer carries compact adapters/ports of the
+same Firestorm rules (each file names its sources and their notices).
 
 ## `archive/tui-chat` post-mortem
 
@@ -240,9 +274,10 @@ were used as regression cases to check in this design.
 ## Tests
 
 ```sh
-cargo test --workspace tui
+cargo test --workspace -- tui_ ao::tests ui::ao::tests::quick_
 cargo clippy -p aurora-tui --all-targets --locked -- -D warnings
 ```
 
-Never test with automated logins to the grid. Memory, idle CPU and the
-twelve-client Pi 5 budget have not been measured yet.
+Never test with automated logins to the grid. Measured on Agni, one client
+stays under 200 MB of memory; idle CPU and the twelve-client Pi 5 budget have
+not been measured yet.

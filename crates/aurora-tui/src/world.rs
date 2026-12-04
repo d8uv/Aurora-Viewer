@@ -4,7 +4,8 @@
 //     Copyright (c) 2013 Ansariel Hiller @ Second Life
 //     originally LGPL 2.1 only
 //   llmessage/llavatarname.cpp, llmessage/llavatarnamecache.cpp,
-//   newview/llworld.cpp, newview/llvoavatar.cpp, newview/llhudtext.cpp
+//   newview/llworld.cpp, newview/llvoavatar.cpp, newview/llvoavatarself.cpp,
+//   newview/llviewermessage.cpp, newview/llhudtext.cpp
 //     Copyright (C) 2010, Linden Research, Inc.
 //     originally LGPL 2.1 only
 // Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
@@ -449,6 +450,10 @@ pub struct World {
     pub position: Vec3,
     pub buffers: Vec<Buffer>,
     objects: HashMap<(RegionHandle, u32), Obj>,
+    /// Just identity/parent metadata for prims, including culled seat children.
+    prim_links: HashMap<(RegionHandle, u32), (Uuid, u32)>,
+    animation_sources: HashMap<Uuid, HashSet<Uuid>>,
+    animation_stops: Vec<Uuid>,
     by_id: HashMap<Uuid, (RegionHandle, u32)>,
     coarse: HashMap<Uuid, (RegionHandle, Vec3)>,
     pub typing: HashSet<Uuid>,
@@ -532,12 +537,14 @@ impl World {
 
     pub fn main_region(&mut self, handle: RegionHandle) {
         if self.region != handle {
+            self.release_seat();
             self.display_names_cap = false;
         }
         self.region = handle;
         self.region_name = self.regions.get(&handle).cloned().unwrap_or_default();
         // Only the agent's region is kept (neighbours are refused anyway).
         self.objects.retain(|(h, _), _| *h == handle);
+        self.prim_links.retain(|(h, _), _| *h == handle);
         self.by_id.retain(|_, (h, _)| *h == handle);
         self.coarse.retain(|_, (h, _)| *h == handle);
         let ids: HashSet<Uuid> = self.by_id.keys().copied().collect();
@@ -601,6 +608,17 @@ impl World {
         }
         for u in objects {
             let avatar = u.avatar;
+            if u.full_id == self.agent
+                && let Some(key) = self.by_id.get(&self.agent)
+                && self.objects.get(key).is_some_and(|o| o.parent != u.parent_id)
+            {
+                self.release_seat();
+            }
+            if avatar {
+                self.prim_links.remove(&(handle, u.local_id));
+            } else {
+                self.prim_links.insert((handle, u.local_id), (u.full_id, u.parent_id));
+            }
             let attach_item = u.attach_item;
             let name = u.name.clone();
             // Plain prims far from anything a text client uses are dropped:
@@ -657,8 +675,20 @@ impl World {
 
     /// Returns the ids of the objects removed.
     pub fn killed(&mut self, handle: RegionHandle, locals: &[u32]) -> Vec<Uuid> {
+        if self.by_id.get(&self.agent).is_some_and(|key| {
+            key.0 == handle
+                && self
+                    .objects
+                    .get(key)
+                    .is_some_and(|o| o.parent != 0 && (locals.contains(&o.parent) || locals.contains(&self.prim_root(handle, o.parent))))
+        }) {
+            self.release_seat();
+        }
         let mut gone = Vec::new();
         for l in locals {
+            if let Some((id, _)) = self.prim_links.remove(&(handle, *l)) {
+                self.stop_source(id);
+            }
             if let Some(o) = self.objects.remove(&(handle, *l)) {
                 self.by_id.remove(&o.full_id);
                 self.props.remove(&o.full_id);
@@ -667,6 +697,74 @@ impl World {
             }
         }
         gone
+    }
+
+    /// process_avatar_animation: source blocks align by index; omitted
+    /// sources retain their previous association while the motion is active.
+    pub fn own_animations(&mut self, anims: &[(Uuid, i32)], sources: &[Uuid]) {
+        self.animation_sources.retain(|_, motions| {
+            motions.retain(|id| anims.iter().any(|(active, _)| active == id));
+            !motions.is_empty()
+        });
+        for ((id, _), source) in anims.iter().zip(sources) {
+            if !source.is_nil() {
+                self.animation_sources.entry(*source).or_default().insert(*id);
+            }
+        }
+    }
+
+    fn prim_root(&self, handle: RegionHandle, mut local: u32) -> u32 {
+        for _ in 0..64 {
+            let Some((_, parent)) = self.prim_links.get(&(handle, local)) else {
+                break;
+            };
+            if *parent == 0 || !self.prim_links.contains_key(&(handle, *parent)) {
+                break;
+            }
+            local = *parent;
+        }
+        local
+    }
+
+    /// LLVOAvatar::getOffObject / LLVOAvatarSelf::stopMotionFromSource:
+    /// stop only the old seat's linkset, never our AO or worn attachments.
+    fn release_seat(&mut self) {
+        let Some((handle, parent)) = self
+            .by_id
+            .get(&self.agent)
+            .and_then(|key| self.objects.get(key).map(|o| (key.0, o.parent)))
+            .filter(|(_, parent)| *parent != 0)
+        else {
+            return;
+        };
+        let root = self.prim_root(handle, parent);
+        let sources: Vec<_> = self
+            .prim_links
+            .iter()
+            .filter(|((h, local), _)| *h == handle && self.prim_root(handle, *local) == root)
+            .map(|(_, (id, _))| *id)
+            .collect();
+        for source in sources {
+            self.stop_source(source);
+        }
+    }
+
+    fn stop_source(&mut self, source: Uuid) {
+        if let Some(motions) = self.animation_sources.remove(&source) {
+            for id in motions {
+                if !self.animation_stops.contains(&id) {
+                    log::info!("animation source released: stop {id} from {source}");
+                    self.animation_stops.push(id);
+                }
+            }
+        }
+    }
+
+    pub fn take_animation_stops(&mut self) -> Vec<(Uuid, bool)> {
+        std::mem::take(&mut self.animation_stops)
+            .into_iter()
+            .map(|id| (id, false))
+            .collect()
     }
 
     pub fn coarse(&mut self, handle: RegionHandle, positions: &[(Uuid, Vec3)]) {
@@ -832,6 +930,13 @@ impl World {
         let (h, l) = *self.by_id.get(&self.agent)?;
         let seat = self.objects.get(&(h, l))?.parent;
         (seat != 0).then(|| self.objects.get(&(h, seat)).map(|o| o.full_id)).flatten()
+    }
+
+    pub fn on_object(&self) -> bool {
+        self.by_id
+            .get(&self.agent)
+            .and_then(|key| self.objects.get(key))
+            .is_some_and(|o| o.parent != 0)
     }
 
     /// The item ids of our worn attachments (their AttachItemID).
@@ -1184,6 +1289,58 @@ mod tests {
             name: name.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tui_leaving_seat_stops_its_linkset_but_not_ao_or_attachments() {
+        let mut w = World::new(Uuid::from_u128(1));
+        w.main_region(1);
+        w.seen(
+            1,
+            &[
+                seen(10, 1, 21, true, Vec3::ZERO, "", None),
+                seen(20, 2, 0, false, Vec3::ZERO, "", None),
+                seen(21, 3, 20, false, Vec3::ZERO, "", None),
+                seen(22, 4, 20, false, Vec3::ZERO, "", None),
+                seen(30, 5, 10, false, Vec3::ZERO, "", None),
+                seen(40, 6, 0, false, Vec3::ZERO, "", None),
+            ],
+        );
+        assert!(!w.by_id.contains_key(&Uuid::from_u128(4)), "plain seat children stay culled");
+        let anims: Vec<_> = (100..106).map(|id| (Uuid::from_u128(id), 1)).collect();
+        let sources: Vec<_> = (1..=6).map(Uuid::from_u128).collect();
+        w.own_animations(&anims, &sources);
+        // Source-less updates preserve known sources only while still playing.
+        w.own_animations(&anims[1..], &[]);
+        assert!(!w.animation_sources.contains_key(&Uuid::from_u128(1)));
+        w.own_animations(&anims, &sources);
+        w.seen(1, &[seen(10, 1, 0, true, Vec3::ZERO, "", None)]);
+        let mut stops = w.take_animation_stops();
+        stops.sort();
+        assert_eq!(stops, (101..104).map(|id| (Uuid::from_u128(id), false)).collect::<Vec<_>>());
+        for source in [1, 5, 6] {
+            assert!(w.animation_sources.contains_key(&Uuid::from_u128(source)));
+        }
+        w.seen(1, &[seen(10, 1, 0, true, Vec3::ZERO, "", None)]);
+        assert!(w.take_animation_stops().is_empty());
+    }
+
+    #[test]
+    fn tui_region_change_releases_seat_and_drops_old_prim_metadata() {
+        let mut w = World::new(Uuid::from_u128(1));
+        w.main_region(1);
+        w.seen(
+            1,
+            &[
+                seen(10, 1, 20, true, Vec3::ZERO, "", None),
+                seen(20, 2, 0, false, Vec3::ZERO, "", None),
+            ],
+        );
+        let anim = Uuid::from_u128(100);
+        w.own_animations(&[(anim, 1)], &[Uuid::from_u128(2)]);
+        w.main_region(2);
+        assert_eq!(w.take_animation_stops(), vec![(anim, false)]);
+        assert!(w.prim_links.is_empty());
     }
 
     #[test]

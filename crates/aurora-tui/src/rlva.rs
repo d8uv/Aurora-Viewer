@@ -231,6 +231,14 @@ impl Rlva {
         !self.enabled || !self.has("sendim") || self.options("sendim").any(|o| Uuid::parse_str(o) == Ok(to))
     }
 
+    pub fn can_recv_im(&self, from: Uuid) -> bool {
+        !self.enabled || !self.has("recvim") || self.options("recvim").any(|o| Uuid::parse_str(o) == Ok(from))
+    }
+
+    pub fn can_pay(&self) -> bool {
+        !self.enabled || !self.has("pay")
+    }
+
     pub fn can_unsit(&self) -> bool {
         !self.enabled || !self.has("unsit")
     }

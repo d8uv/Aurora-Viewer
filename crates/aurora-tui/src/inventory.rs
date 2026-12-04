@@ -29,6 +29,8 @@ pub struct Inventory {
     pub loaded: HashSet<Uuid>,
     /// Folders asked for and not answered yet.
     pub pending: HashSet<Uuid>,
+    /// Failed reads wait for a new region's capabilities or a reconnect.
+    pub failed: HashSet<Uuid>,
 }
 
 impl Inventory {
@@ -46,6 +48,7 @@ impl Inventory {
     pub fn apply_contents(&mut self, contents: &[FolderContents]) {
         for c in contents {
             self.pending.remove(&c.folder_id);
+            self.failed.remove(&c.folder_id);
             self.loaded.insert(c.folder_id);
             if let Some(f) = self.folders.get_mut(&c.folder_id) {
                 f.version = c.version;
@@ -125,11 +128,20 @@ impl Inventory {
         }
     }
 
-    /// The folders of `ids` neither loaded nor asked for; marks them asked.
+    /// Unloaded folders not already pending or failed; marks them asked.
     pub fn want(&mut self, ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
         ids.into_iter()
-            .filter(|id| !self.loaded.contains(id) && self.pending.insert(*id))
+            .filter(|id| !self.loaded.contains(id) && !self.failed.contains(id) && self.pending.insert(*id))
             .collect()
+    }
+
+    pub fn fetch_failed(&mut self, ids: &[Uuid]) -> bool {
+        let mut changed = false;
+        for id in ids {
+            self.pending.remove(id);
+            changed |= self.failed.insert(*id);
+        }
+        changed
     }
 
     /// Every item of `folder` and of its subfolders, as far as they are loaded.

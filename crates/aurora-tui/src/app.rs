@@ -1,7 +1,8 @@
 // Original copyright notices of the code this file ports or follows, from the
 // Second Life viewer and Firestorm sources (indra/):
 //   newview/llimprocessing.cpp, newview/llimview.cpp, newview/llviewermessage.cpp,
-//   newview/llfloaterimnearbychat.cpp, newview/llagent.cpp
+//   newview/llfloaterimnearbychat.cpp, newview/llagent.cpp,
+//   newview/llfloaterpay.cpp, newview/llfloaterpay.h
 //     Copyright (C) 2001-2018, Linden Research, Inc.
 //     originally LGPL 2.1 only
 // Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
@@ -31,7 +32,7 @@ use crate::world::{self, BufferKind, Line, LineKind, SpeakerFmt, World, clock};
 use aurora_i18n::tr;
 use aurora_net::{
     AGENT_STATE_TYPING, AgentControls, ChatMessage, ChatSourceType, ChatType, InstantMessage, LoginResponse, NetCommand, NetEvent,
-    SessionMethod, control,
+    RegionHandle, SessionMethod, control,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use glam::{Quat, Vec3};
@@ -55,6 +56,17 @@ const GO_RANGE: f64 = 100.0;
 const PROMPT_QUIET: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 const PAGE: usize = 10;
+/// PAY_BUTTON_DEFAULT_0..3 (lllslconstants.h).
+pub const PAY_QUICK_AMOUNTS: [i32; 4] = [1, 5, 10, 20];
+/// max_length_bytes of floater_pay.xml's amount and payment_message fields.
+const PAY_AMOUNT_DIGITS: usize = 9;
+const PAY_MESSAGE_BYTES: usize = 127;
+/// How long the Pay modal waits for the server before showing sent.
+const PAY_ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// How long a balance +/- flash stays beside the header balance.
+const BALANCE_DELTA_TTL: Duration = Duration::from_secs(6);
+/// Transaction ids remembered (process_money_balance_reply's MAX_LOOKBACK).
+const MAX_RECENT_TRANSACTIONS: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -113,6 +125,30 @@ pub struct Entry {
     pub action: Action,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayField {
+    Amount,
+    Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayStage {
+    Edit,
+    Confirm(i32),
+    Sending { amount: i32, since: Instant },
+    Sent { amount: i32, balance: Option<i32> },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayOverlay {
+    pub to: Uuid,
+    pub amount: String,
+    pub message: String,
+    pub field: PayField,
+    pub stage: PayStage,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     None,
@@ -120,7 +156,18 @@ pub enum Overlay {
     Palette { query: String, selected: usize, filter: Filter },
     Notecard { title: String, text: String, scroll: usize },
     Inspect { scroll: usize },
+    Pay(PayOverlay),
     Help,
+}
+
+/// Format an L$ amount as `L$ 1,250` using the active locale's currency and grouping.
+pub fn format_lindens(amount: i32) -> String {
+    format!("{} {}", aurora_i18n::currency(), aurora_i18n::integer(i64::from(amount.max(0))))
+}
+
+/// Positive integer amount typed in the Pay modal (LLFloaterPay::onKeystroke).
+pub fn parse_pay_amount(text: &str) -> Option<i32> {
+    text.trim().parse::<i32>().ok().filter(|v| *v > 0)
 }
 
 /// How a line typed in Local is sent.
@@ -288,6 +335,10 @@ pub struct App {
     typing: Option<Instant>,
     im_typing: Option<(Uuid, Instant)>,
     pub ping: u32,
+    pub balance: Option<i32>,
+    pub balance_change: Option<(i32, Instant)>,
+    last_pay_amount: i32,
+    recent_transactions: VecDeque<Uuid>,
     pub groups: HashMap<Uuid, String>,
     group_queue: HashMap<Uuid, Vec<String>>,
     joined: HashSet<Uuid>,
@@ -295,6 +346,7 @@ pub struct App {
     teleports: HashMap<Uuid, Vec3>,
     notecards: HashMap<Uuid, String>,
     asked_items: HashSet<Uuid>,
+    inventory_regions: HashSet<RegionHandle>,
     handshake: bool,
     my_names: Vec<String>,
 }
@@ -351,6 +403,10 @@ impl App {
             typing: None,
             im_typing: None,
             ping: 0,
+            balance: None,
+            balance_change: None,
+            last_pay_amount: 0,
+            recent_transactions: VecDeque::new(),
             groups: HashMap::new(),
             group_queue: HashMap::new(),
             joined: HashSet::new(),
@@ -358,6 +414,7 @@ impl App {
             teleports: HashMap::new(),
             notecards: HashMap::new(),
             asked_items: HashSet::new(),
+            inventory_regions: HashSet::new(),
             handshake: false,
             my_names: Vec::new(),
         };
@@ -440,6 +497,11 @@ impl App {
     /// The folders the sidekick lists: AO sets, landmarks, notecards and the
     /// saved outfits, fetched as their parents arrive.
     fn fetch_folders(&mut self) {
+        // The login skeleton can arrive before seed capabilities. Asking now
+        // fails locally, leaving every AO state folder waiting for no reply.
+        if !self.inventory_regions.contains(&self.world.region) {
+            return;
+        }
         let mut want = crate::ao::wanted_folders(&self.inv);
         fn tree(inv: &Inventory, folder: Uuid, depth: u8, out: &mut Vec<Uuid>) {
             out.push(folder);
@@ -472,6 +534,14 @@ impl App {
     fn after_inventory(&mut self, now: Instant) {
         let (sets, missing) = crate::ao::discover(&self.inv);
         if sets != self.ao.sets {
+            for set in &sets {
+                log::debug!(
+                    "AO discovery: set {:?}, slots {:?}, missing originals {}",
+                    set.name,
+                    set.states.iter().map(|(state, slot)| (state, slot.anims.len())).collect::<Vec<_>>(),
+                    missing.len()
+                );
+            }
             self.ao.set_sets(sets);
             let changes = self.ao.update(now, None);
             self.animate(changes);
@@ -492,6 +562,8 @@ impl App {
 
     fn animate(&mut self, changes: Vec<(Uuid, bool)>) {
         if !changes.is_empty() {
+            log::debug!("animation changes: {changes:?}");
+            self.dirty = true;
             self.out.push(NetCommand::AgentAnimationChanges { changes });
         }
     }
@@ -732,12 +804,32 @@ impl App {
                 }
             }
             NetEvent::MainRegionChanged { handle } => {
+                if handle != self.world.region {
+                    self.ao.region_changed();
+                    self.inv.failed.clear();
+                }
                 self.world.main_region(handle);
+                // A connected neighbour can become main without another caps event.
+                self.fetch_folders();
             }
             NetEvent::Capabilities { handle, caps } => {
+                let ready = caps.contains_key("InventoryAPIv3") || caps.contains_key("FetchInventoryDescendents2");
+                let newly_ready = if ready {
+                    self.inventory_regions.insert(handle)
+                } else {
+                    self.inventory_regions.remove(&handle);
+                    false
+                };
                 if handle == self.world.region {
                     self.world.display_names_cap = caps.contains_key("GetDisplayNames");
+                    if newly_ready {
+                        self.inv.failed.clear();
+                    }
+                    self.fetch_folders();
                 }
+            }
+            NetEvent::RegionRemoved { handle } => {
+                self.inventory_regions.remove(&handle);
             }
             NetEvent::AgentMovementComplete { position, .. } => self.world.position = position,
             NetEvent::ObjectProperties(props) => self.world.set_props(&props),
@@ -965,7 +1057,9 @@ impl App {
                 };
                 self.prompt(title, body, kind, self.config.bell.dialog, now);
             }
-            NetEvent::AvatarAnimations { avatar, anims, .. } if avatar == self.agent() => {
+            NetEvent::AvatarAnimations { avatar, anims, sources } if avatar == self.agent() => {
+                log::debug!("own animations: {anims:?}, sources: {sources:?}");
+                self.world.own_animations(&anims, &sources);
                 let ids: Vec<Uuid> = anims.iter().map(|(id, _)| *id).collect();
                 let changes = self.ao.update(now, Some(&ids));
                 self.animate(changes);
@@ -973,6 +1067,15 @@ impl App {
             NetEvent::InventoryContents(contents) => {
                 self.inv.apply_contents(&contents);
                 self.after_inventory(now);
+            }
+            NetEvent::InventoryFetchFailed { folders, too_big, status } => {
+                log::warn!(
+                    "TUI inventory fetch failed: {} folders, status {status:?}, too_big={too_big}",
+                    folders.len()
+                );
+                if self.inv.fetch_failed(&folders) {
+                    self.system(tr!("inventory-move-loading-failed"));
+                }
             }
             NetEvent::InventoryUpdated { folders, items, .. } => {
                 self.inv.apply_folders(&folders);
@@ -1005,7 +1108,39 @@ impl App {
                 let cmds = self.outfit.bake_result(success, expected);
                 self.out.extend(cmds);
             }
+            NetEvent::Balance(balance) => self.on_balance(balance, now),
+            NetEvent::MoneyTransaction {
+                id,
+                success,
+                kind,
+                source,
+                source_group,
+                dest,
+                dest_group,
+                amount,
+                item,
+                description,
+            } => self.on_money_transaction(
+                id,
+                success,
+                kind,
+                source,
+                source_group,
+                dest,
+                dest_group,
+                amount,
+                &item,
+                &description,
+            ),
             _ => self.dirty = false,
+        }
+        let stops = self.world.take_animation_stops();
+        self.animate(stops);
+        let on_object = self.world.on_object();
+        if self.ao.on_object != on_object {
+            self.ao.on_object = on_object;
+            let changes = self.ao.update(now, None);
+            self.animate(changes);
         }
     }
 
@@ -1220,6 +1355,18 @@ impl App {
     }
 
     fn apply_rlva(&mut self, effects: Vec<Effect>, now: Instant) {
+        if !self.rlva.can_pay()
+            && matches!(
+                self.overlay,
+                Overlay::Pay(PayOverlay {
+                    stage: PayStage::Edit | PayStage::Confirm(_),
+                    ..
+                })
+            )
+        {
+            self.overlay = Overlay::None;
+            self.system(tr!("tui-rlva-blocked"));
+        }
         for e in effects {
             match e {
                 Effect::Reply { channel, text } => self.out.push(NetCommand::ChatReply { message: text, channel }),
@@ -1509,6 +1656,16 @@ impl App {
                 Some(to) => self.offer_teleport(to, args),
                 None => self.system(tr!("tui-usage-tpoffer")),
             },
+            "pay" => self.slash_pay(args),
+            "balance" => {
+                if !self.offline {
+                    self.out.push(NetCommand::RequestBalance);
+                }
+                match self.balance {
+                    Some(b) => self.system(tr!("tui-balance-current", amount = format_lindens(b))),
+                    None => self.system(tr!("tui-balance-unknown")),
+                }
+            }
             "afk" => self.set_afk(!self.afk, false),
             "quit" | "logout" => self.begin_quit(now),
             "help" => self.overlay = Overlay::Help,
@@ -1754,6 +1911,20 @@ impl App {
         if self.quit_armed.is_some_and(|t| now - t >= PROMPT_QUIET) {
             self.quit_armed = None;
         }
+        if self
+            .balance_change
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) >= BALANCE_DELTA_TTL)
+        {
+            self.balance_change = None;
+            self.dirty = true;
+        }
+        if let Overlay::Pay(pay) = &mut self.overlay
+            && let PayStage::Sending { amount, since } = pay.stage
+            && now.saturating_duration_since(since) >= PAY_ANSWER_WAIT
+        {
+            pay.stage = PayStage::Sent { amount, balance: None };
+            self.dirty = true;
+        }
     }
 
     /// The next instant `tick` has work at, besides the 1 Hz status tick.
@@ -1788,9 +1959,29 @@ impl App {
     // ---- keys ------------------------------------------------------------
 
     pub fn on_paste(&mut self, text: &str, now: Instant) {
+        let can_im = match &self.overlay {
+            Overlay::Pay(pay) => self.rlva.can_im(pay.to),
+            _ => true,
+        };
         match &mut self.overlay {
             Overlay::Dialog { text: t, .. } => t.push_str(text),
             Overlay::Palette { query, .. } => query.push_str(text.lines().next().unwrap_or("")),
+            Overlay::Pay(pay) if pay.stage == PayStage::Edit => match pay.field {
+                PayField::Amount => {
+                    for c in text.chars().filter(char::is_ascii_digit) {
+                        push_pay_digit(&mut pay.amount, c);
+                    }
+                }
+                PayField::Message if can_im => {
+                    for c in text.lines().next().unwrap_or("").chars() {
+                        if pay.message.len() + c.len_utf8() > PAY_MESSAGE_BYTES {
+                            break;
+                        }
+                        pay.message.push(c);
+                    }
+                }
+                PayField::Message => {}
+            },
             Overlay::None if self.mode == Mode::Insert => {
                 let text = text.replace("\r\n", "\n");
                 self.input.insert_str(self.cursor, &text);
@@ -1830,6 +2021,7 @@ impl App {
         match self.overlay {
             Overlay::Dialog { .. } => return self.dialog_key(key, now),
             Overlay::Palette { .. } => return self.palette_key(key, now),
+            Overlay::Pay(_) => return self.pay_key(key, now),
             Overlay::Inspect { .. } => {
                 let id = self.inspect.unwrap_or(self.agent());
                 match key.code {
@@ -1847,6 +2039,10 @@ impl App {
                         self.open_im(id);
                         self.input = "/tprequest ".into();
                         self.cursor = self.input.len();
+                        return true;
+                    }
+                    KeyCode::Char('$') if id != self.agent() => {
+                        self.open_pay(id, None);
                         return true;
                     }
                     _ => {}
@@ -2056,6 +2252,11 @@ impl App {
                 let id = self.im_target().or(self.inspect).unwrap_or(self.agent());
                 self.open_inspect(id);
             }
+            KeyCode::Char('$') => {
+                if let Some(id) = self.im_target().or(self.inspect).filter(|id| *id != self.agent()) {
+                    self.open_pay(id, None);
+                }
+            }
             KeyCode::Char('s') => {
                 self.sidebar = !self.sidebar;
                 if !self.sidebar {
@@ -2072,6 +2273,10 @@ impl App {
             }
             KeyCode::Char('S') => {
                 let changes = self.ao.toggle_sits(now);
+                self.animate(changes);
+            }
+            KeyCode::Char('C') => {
+                let changes = self.ao.toggle_cycle(now);
                 self.animate(changes);
             }
             KeyCode::Char('o') => {
@@ -2198,6 +2403,11 @@ impl App {
                     self.cursor = self.input.len();
                 }
             }
+            KeyCode::Char('$') if person.is_some() => {
+                if let Some(id) = person {
+                    self.open_pay(id, None);
+                }
+            }
             _ => return false,
         }
         true
@@ -2207,6 +2417,366 @@ impl App {
         self.inspect = Some(id);
         self.world.ask_name(id);
         self.overlay = Overlay::Inspect { scroll: 0 };
+    }
+
+    // ---- L$ balance and payments -----------------------------------------
+
+    /// Requests a fresh balance from the simulator (clicking the header balance
+    /// or opening Pay before the initial reply arrives).
+    pub fn request_balance(&mut self) {
+        if !self.offline {
+            self.out.push(NetCommand::RequestBalance);
+        }
+    }
+
+    pub fn open_pay(&mut self, to: Uuid, preset_amount: Option<i32>) {
+        if to.is_nil() || to == self.agent() {
+            return;
+        }
+        if !self.rlva.can_pay() {
+            self.system(tr!("tui-rlva-blocked"));
+            return;
+        }
+        self.world.ask_name(to);
+        if self.balance.is_none() {
+            self.request_balance();
+        }
+        let amount = preset_amount
+            .filter(|a| *a > 0)
+            .or((self.last_pay_amount > 0).then_some(self.last_pay_amount))
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        self.overlay = Overlay::Pay(PayOverlay {
+            to,
+            amount,
+            message: String::new(),
+            field: PayField::Amount,
+            stage: PayStage::Edit,
+        });
+    }
+
+    pub fn pay_set_quick_amount(&mut self, amount: i32) {
+        if let Overlay::Pay(pay) = &mut self.overlay
+            && pay.stage == PayStage::Edit
+            && amount > 0
+        {
+            pay.amount = amount.to_string();
+            pay.field = PayField::Amount;
+            self.dirty = true;
+        }
+    }
+
+    pub fn pay_select_field(&mut self, field: PayField) {
+        let can_im = match &self.overlay {
+            Overlay::Pay(pay) => self.rlva.can_im(pay.to),
+            _ => false,
+        };
+        if let Overlay::Pay(pay) = &mut self.overlay
+            && pay.stage == PayStage::Edit
+            && (field == PayField::Amount || can_im)
+        {
+            pay.field = field;
+            self.dirty = true;
+        }
+    }
+
+    fn slash_pay(&mut self, args: &str) {
+        let args = args.trim();
+        if args.is_empty() {
+            match self.im_target().filter(|id| *id != self.agent()) {
+                Some(to) => self.open_pay(to, None),
+                None => self.system(tr!("tui-usage-pay")),
+            }
+            return;
+        }
+        if let Some(amount) = parse_pay_amount(args)
+            && let Some(to) = self.im_target().filter(|id| *id != self.agent())
+        {
+            self.open_pay(to, Some(amount));
+            return;
+        }
+        if let Some((head, tail)) = args.rsplit_once(' ')
+            && let Some(amount) = parse_pay_amount(tail)
+            && let Some(to) = self.find_person(head).filter(|id| *id != self.agent())
+        {
+            self.open_pay(to, Some(amount));
+            return;
+        }
+        match self.find_person(args).filter(|id| *id != self.agent()) {
+            Some(to) => self.open_pay(to, None),
+            None => self.system(tr!("tui-usage-pay")),
+        }
+    }
+
+    fn on_balance(&mut self, balance: i32, now: Instant) {
+        if let Some(old) = self.balance
+            && balance != old
+        {
+            self.balance_change = Some((balance.saturating_sub(old), now));
+        }
+        self.balance = Some(balance);
+        if let Overlay::Pay(pay) = &mut self.overlay {
+            match pay.stage {
+                PayStage::Sending { amount, .. } => {
+                    pay.stage = PayStage::Sent {
+                        amount,
+                        balance: Some(balance),
+                    };
+                }
+                PayStage::Sent { amount, balance: None } => {
+                    pay.stage = PayStage::Sent {
+                        amount,
+                        balance: Some(balance),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_money_transaction(
+        &mut self,
+        id: Uuid,
+        success: bool,
+        kind: i32,
+        source: Uuid,
+        source_group: bool,
+        dest: Uuid,
+        dest_group: bool,
+        amount: i32,
+        item: &str,
+        description: &str,
+    ) {
+        if let Overlay::Pay(pay) = &mut self.overlay
+            && kind == aurora_net::trans::GIFT
+            && !dest_group
+            && dest == pay.to
+            && let PayStage::Sending { amount: sent_amount, .. } = pay.stage
+        {
+            pay.stage = if success {
+                PayStage::Sent {
+                    amount: sent_amount,
+                    balance: None,
+                }
+            } else {
+                let reason = description.trim();
+                PayStage::Failed(if reason.is_empty() {
+                    tr!("ui-pay-failed").to_owned()
+                } else {
+                    reason.to_owned()
+                })
+            };
+        }
+        if !id.is_nil() {
+            if self.recent_transactions.contains(&id) {
+                return;
+            }
+            if self.recent_transactions.len() >= MAX_RECENT_TRANSACTIONS {
+                self.recent_transactions.pop_front();
+            }
+            self.recent_transactions.push_back(id);
+        }
+        let me = self.agent();
+        let sent = source == me;
+        let other = if sent { dest } else { source };
+        if !success || amount <= 0 || (!sent && (dest != me || dest_group)) || other == me {
+            return;
+        }
+        let other_is_group = if sent { dest_group } else { source_group };
+        if !other.is_nil() && !other_is_group {
+            self.world.ask_name(other);
+        }
+        let amount_str = aurora_i18n::integer(i64::from(amount));
+        // "Payment" is the simulator's sentinel for an empty gift message
+        // (reason_from_transaction_type, indra/newview/llviewermessage.cpp).
+        let raw_msg = if item == "Payment" { "" } else { item.trim() };
+        if kind == aurora_net::trans::GIFT && !source_group && !dest_group && !other.is_nil() {
+            let name = self.world.chat_name(other);
+            // FIRE-21803: hide payment message when RLVa blocks IMs from payer.
+            let msg = if !sent && !self.rlva.can_recv_im(other) { "" } else { raw_msg };
+            let text = match (sent, msg.is_empty()) {
+                (true, true) => tr!("world-payments-you-paid", name = name, amount = amount_str),
+                (true, false) => tr!(
+                    "world-payments-you-paid-message",
+                    name = name,
+                    amount = amount_str,
+                    message = msg.to_owned()
+                ),
+                (false, true) => tr!("world-payments-paid-you", name = name, amount = amount_str),
+                (false, false) => tr!(
+                    "world-payments-paid-you-message",
+                    name = name,
+                    amount = amount_str,
+                    message = msg.to_owned()
+                ),
+            };
+            self.system(text.clone());
+            if let Some(buf) = self.world.find(BufferKind::Im(other)) {
+                self.world.buffers[buf].push(
+                    Line {
+                        time: clock(),
+                        who: String::new(),
+                        speaker: None,
+                        text,
+                        kind: LineKind::System,
+                        mention: false,
+                    },
+                    buf == self.current || sent,
+                );
+            }
+        } else if !sent {
+            let text = if !other.is_nil() && !source_group {
+                let name = self.world.chat_name(other);
+                let reason = match kind {
+                    aurora_net::trans::OBJECT_SALE | aurora_net::trans::PAY_OBJECT if !item.trim().is_empty() => {
+                        tr!("world-payments-for-item", item = item.trim().to_owned())
+                    }
+                    aurora_net::trans::LAND_SALE => tr!("world-payments-for-land").to_owned(),
+                    aurora_net::trans::LAND_PASS_SALE => tr!("world-payments-for-land-pass").to_owned(),
+                    aurora_net::trans::GROUP_LAND_DEED => tr!("world-payments-for-land-deed").to_owned(),
+                    _ => String::new(),
+                };
+                if reason.is_empty() {
+                    tr!("world-payments-paid-you", name = name, amount = amount_str)
+                } else {
+                    tr!("world-payments-paid-you-reason", name = name, amount = amount_str, reason = reason)
+                }
+            } else if !description.trim().is_empty() {
+                description.trim().to_owned()
+            } else {
+                format!("{}: +{}", tr!("world-payments-received-title"), format_lindens(amount))
+            };
+            self.system(text);
+        }
+    }
+
+    fn pay_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(pay) = (match &self.overlay {
+            Overlay::Pay(p) => Some(p.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let can_im = self.rlva.can_im(pay.to);
+        match pay.stage {
+            PayStage::Edit => {
+                if !can_im && let Overlay::Pay(p) = &mut self.overlay {
+                    p.message.clear();
+                    p.field = PayField::Amount;
+                }
+                match key.code {
+                    KeyCode::Esc => self.overlay = Overlay::None,
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            p.field = if p.field == PayField::Amount && can_im {
+                                PayField::Message
+                            } else {
+                                PayField::Amount
+                            };
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if !self.rlva.can_pay() {
+                            if let Overlay::Pay(p) = &mut self.overlay {
+                                p.stage = PayStage::Failed(tr!("tui-rlva-blocked").to_owned());
+                            }
+                            return true;
+                        }
+                        if let Some(amount) = parse_pay_amount(&pay.amount)
+                            && self.balance.is_some_and(|b| b >= amount)
+                            && let Overlay::Pay(p) = &mut self.overlay
+                        {
+                            p.stage = PayStage::Confirm(amount);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            match p.field {
+                                PayField::Amount => {
+                                    p.amount.pop();
+                                }
+                                PayField::Message => {
+                                    p.message.pop();
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            match p.field {
+                                PayField::Amount => p.amount.clear(),
+                                PayField::Message => p.message.clear(),
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            match p.field {
+                                PayField::Amount if c.is_ascii_digit() => push_pay_digit(&mut p.amount, c),
+                                PayField::Message if can_im && p.message.len() + c.len_utf8() <= PAY_MESSAGE_BYTES => {
+                                    p.message.push(c);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PayStage::Confirm(amount) => match key.code {
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    if let Overlay::Pay(p) = &mut self.overlay {
+                        p.stage = PayStage::Edit;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if !self.rlva.can_pay() {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            p.stage = PayStage::Failed(tr!("tui-rlva-blocked").to_owned());
+                        }
+                        return true;
+                    }
+                    if !self.balance.is_some_and(|b| b >= amount) {
+                        if let Overlay::Pay(p) = &mut self.overlay {
+                            p.stage = PayStage::Failed(tr!("common-insufficient-or-unknown-balance").to_owned());
+                        }
+                        return true;
+                    }
+                    self.last_pay_amount = amount;
+                    let message = if can_im { pay.message.trim().to_owned() } else { String::new() };
+                    self.out.push(NetCommand::PayResident {
+                        to: pay.to,
+                        group: false,
+                        amount,
+                        message,
+                    });
+                    if let Overlay::Pay(p) = &mut self.overlay {
+                        p.stage = PayStage::Sending { amount, since: now };
+                    }
+                }
+                _ => {}
+            },
+            PayStage::Sending { .. } => {
+                if key.code == KeyCode::Esc {
+                    self.overlay = Overlay::None;
+                }
+            }
+            PayStage::Sent { .. } | PayStage::Failed(_) => match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.overlay = Overlay::None,
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    if let Overlay::Pay(p) = &mut self.overlay {
+                        p.message.clear();
+                        p.field = PayField::Amount;
+                        p.stage = PayStage::Edit;
+                    }
+                }
+                _ => {}
+            },
+        }
+        true
     }
 
     /// Their IM buffer, ready to type in.
@@ -2357,9 +2927,307 @@ fn next_boundary(s: &str, i: usize) -> usize {
     s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
 }
 
+fn push_pay_digit(amount: &mut String, digit: char) {
+    if amount == "0" {
+        amount.clear();
+    }
+    if amount.is_empty() && digit == '0' {
+        return;
+    }
+    if amount.len() < PAY_AMOUNT_DIGITS {
+        amount.push(digit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_ao_loads_stands_when_login_skeleton_precedes_inventory_capabilities() {
+        use crate::ao::State;
+        use aurora_llsd::{Llsd, llsd_map};
+        use aurora_net::inventory::{FolderContents, InvItem};
+        use std::sync::Arc;
+
+        for capability in ["InventoryAPIv3", "FetchInventoryDescendents2"] {
+            let now = Instant::now();
+            let mut login = crate::login::offline();
+            login.inventory_root = Uuid::from_u128(10);
+            let skeleton = [
+                (10, 0, "My Inventory"),
+                (11, 10, "#Firestorm"),
+                (12, 11, "#AO"),
+                (13, 12, "Test:SO:**"),
+                (14, 13, "Standing:CY"),
+            ]
+            .into_iter()
+            .map(|(id, parent, name)| {
+                llsd_map! {
+                    "folder_id" => Uuid::from_u128(id),
+                    "parent_id" => Uuid::from_u128(parent),
+                    "name" => name,
+                }
+            })
+            .collect();
+            login.raw = llsd_map! { "inventory-skeleton" => Llsd::Array(skeleton) };
+            let mut app = App::new(&login, Config::default(), false, now);
+            assert!(app.inv.pending.is_empty(), "login must not mark unfetchable folders pending");
+            assert!(!app.out.iter().any(|cmd| matches!(cmd, NetCommand::FetchInventory { .. })));
+            app.on_net(
+                NetEvent::AvatarAnimations {
+                    avatar: app.agent(),
+                    anims: vec![(State::Standing.motion(), 1)],
+                    sources: vec![],
+                },
+                now,
+            );
+            // An unsolicited inventory update must not bypass the same gate.
+            app.on_net(NetEvent::InventoryItems(vec![]), now);
+            assert!(app.inv.pending.is_empty());
+            app.out.clear();
+            let caps = Arc::new(HashMap::from([(capability.into(), "https://example.invalid/inventory".into())]));
+            app.on_net(
+                NetEvent::Capabilities {
+                    handle: app.world.region + 1,
+                    caps: caps.clone(),
+                },
+                now,
+            );
+            assert!(app.inv.pending.is_empty(), "a neighbour's capabilities do not enable our inventory");
+            app.on_net(
+                NetEvent::Capabilities {
+                    handle: app.world.region,
+                    caps: caps.clone(),
+                },
+                now,
+            );
+            let requested: Vec<_> = app
+                .out
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    NetCommand::FetchInventory { folders, owner, library } => {
+                        assert_eq!(*owner, app.agent());
+                        assert!(!library);
+                        Some(folders.clone())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(requested, (11..=14).map(Uuid::from_u128).collect::<Vec<_>>());
+            app.out.clear();
+            app.on_net(
+                NetEvent::Capabilities {
+                    handle: app.world.region,
+                    caps,
+                },
+                now,
+            );
+            assert!(!app.out.iter().any(|cmd| matches!(cmd, NetCommand::FetchInventory { .. })));
+
+            let original = Uuid::from_u128(20);
+            let stand = Uuid::from_u128(21);
+            app.on_net(
+                NetEvent::InventoryContents(vec![FolderContents {
+                    folder_id: Uuid::from_u128(14),
+                    owner_id: app.agent(),
+                    version: 1,
+                    folders: vec![],
+                    items: vec![InvItem {
+                        id: Uuid::from_u128(22),
+                        parent: Uuid::from_u128(14),
+                        name: "Stand".into(),
+                        asset_type: inventory::AT_LINK,
+                        inv_type: 19,
+                        asset_id: original,
+                        ..Default::default()
+                    }],
+                }]),
+                now,
+            );
+            assert!(
+                app.out
+                    .iter()
+                    .any(|cmd| matches!(cmd, NetCommand::FetchItems { items, .. } if items == &[original]))
+            );
+            app.out.clear();
+            app.on_net(
+                NetEvent::InventoryItems(vec![InvItem {
+                    id: original,
+                    parent: login.inventory_root,
+                    asset_type: inventory::AT_ANIMATION,
+                    asset_id: stand,
+                    name: "Stand".into(),
+                    ..Default::default()
+                }]),
+                now,
+            );
+            assert!(app.out.iter().any(|cmd| matches!(
+                cmd,
+                NetCommand::AgentAnimationChanges { changes }
+                    if changes == &vec![(State::Standing.motion(), false), (stand, true)]
+            )));
+            app.on_net(
+                NetEvent::AvatarAnimations {
+                    avatar: app.agent(),
+                    anims: vec![(stand, 1)],
+                    sources: vec![],
+                },
+                now,
+            );
+            assert_eq!(app.ao.status(), Some(("Test".into(), "Stand".into())));
+        }
+    }
+
+    #[test]
+    fn tui_failed_inventory_is_reported_without_hammering_and_retries_in_next_region() {
+        use aurora_net::inventory::InvFolder;
+        use std::sync::Arc;
+
+        for caps_first in [false, true] {
+            let now = Instant::now();
+            let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+            let folder = Uuid::from_u128(10);
+            app.inv.apply_folders(&[InvFolder {
+                id: folder,
+                parent: app.inv.root,
+                name: "My Outfits".into(),
+                type_default: inventory::FT_MY_OUTFITS,
+                ..Default::default()
+            }]);
+            let caps = Arc::new(HashMap::from([(
+                "InventoryAPIv3".into(),
+                "https://example.invalid/inventory".into(),
+            )]));
+            app.on_net(
+                NetEvent::Capabilities {
+                    handle: app.world.region,
+                    caps: caps.clone(),
+                },
+                now,
+            );
+            assert!(app.inv.pending.contains(&folder));
+            app.out.clear();
+            app.on_net(
+                NetEvent::InventoryFetchFailed {
+                    folders: vec![folder],
+                    too_big: false,
+                    status: Some(503),
+                },
+                now,
+            );
+            assert!(!app.inv.pending.contains(&folder));
+            assert!(app.inv.failed.contains(&folder));
+            let system = app.world.find(BufferKind::System).expect("system buffer");
+            assert_eq!(
+                app.world.buffers[system].lines.back().expect("failure notification").text,
+                tr!("inventory-move-loading-failed")
+            );
+            app.fetch_folders();
+            assert!(!app.out.iter().any(|cmd| matches!(cmd, NetCommand::FetchInventory { .. })));
+            let next_region = app.world.region + 1;
+            if caps_first {
+                app.on_net(
+                    NetEvent::Capabilities {
+                        handle: next_region,
+                        caps: caps.clone(),
+                    },
+                    now,
+                );
+                assert!(!app.out.iter().any(|cmd| matches!(cmd, NetCommand::FetchInventory { .. })));
+            }
+            app.on_net(NetEvent::MainRegionChanged { handle: next_region }, now);
+            if !caps_first {
+                app.on_net(NetEvent::Capabilities { handle: next_region, caps }, now);
+            }
+            assert!(app.inv.failed.is_empty());
+            assert!(
+                app.out
+                    .iter()
+                    .any(|cmd| matches!(cmd, NetCommand::FetchInventory { folders, .. } if folders == &[folder]))
+            );
+        }
+    }
+
+    #[test]
+    fn tui_animation_signals_drive_outbound_ao_and_seat_stops() {
+        use crate::ao::{Set, Slot, State};
+        use crate::world::Seen;
+
+        let now = Instant::now();
+        let login = crate::login::offline();
+        let mut app = App::new(&login, Config::default(), false, now);
+        let agent = app.agent();
+        let stand = Uuid::from_u128(100);
+        app.ao.set_sets(vec![Set {
+            id: Uuid::from_u128(10),
+            name: "Test AO".into(),
+            sits: true,
+            default: true,
+            states: HashMap::from([(
+                State::Standing,
+                Slot {
+                    anims: vec![("Stand".into(), stand)],
+                    ..Default::default()
+                },
+            )]),
+        }]);
+        app.out.clear();
+        app.on_net(
+            NetEvent::AvatarAnimations {
+                avatar: agent,
+                anims: vec![(State::Standing.motion(), 1)],
+                sources: vec![],
+            },
+            now,
+        );
+        assert!(matches!(
+            app.out.as_slice(),
+            [NetCommand::AgentAnimationChanges { changes }]
+                if changes == &vec![(State::Standing.motion(), false), (stand, true)]
+        ));
+        let seat = Uuid::from_u128(200);
+        let sit = Uuid::from_u128(201);
+        app.world.seen(
+            app.world.region,
+            &[
+                Seen {
+                    full_id: agent,
+                    local_id: 1,
+                    parent_id: 2,
+                    avatar: true,
+                    ..Default::default()
+                },
+                Seen {
+                    full_id: seat,
+                    local_id: 2,
+                    ..Default::default()
+                },
+            ],
+        );
+        app.on_net(
+            NetEvent::AvatarAnimations {
+                avatar: agent,
+                anims: vec![(sit, 1), (State::Sitting.motion(), 1)],
+                sources: vec![seat],
+            },
+            now,
+        );
+        app.out.clear();
+        // A simulator parent update or a region change must flush the world's
+        // source stops through the same command path as the AO.
+        app.on_net(
+            NetEvent::MainRegionChanged {
+                handle: app.world.region + 1,
+            },
+            now,
+        );
+        assert!(matches!(
+            app.out.as_slice(),
+            [NetCommand::AgentAnimationChanges { changes }] if changes == &vec![(sit, false)]
+        ));
+    }
 
     #[test]
     fn tui_inspect_popup_preserves_sidebar_and_opens_im() {
@@ -2586,5 +3454,186 @@ mod tests {
         assert_eq!(app.find_person("иєу"), Some(ney));
         assert_eq!(app.find_person("fae.charm"), Some(ney));
         assert_eq!(app.find_person("Fae Charm"), Some(ney));
+    }
+
+    #[test]
+    fn tui_linden_balance_updates_receives_and_deduplicates_transactions() {
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let agent = app.agent();
+        let alice = Uuid::from_u128(42);
+        app.world.set_legacy_name(alice, "Alice", "Resident");
+        let im_idx = app.im_buffer(alice);
+
+        app.on_net(NetEvent::Balance(1000), now);
+        assert_eq!(app.balance, Some(1000));
+        assert_eq!(app.balance_change, None);
+
+        let tx_id = Uuid::from_u128(999);
+        let tx = NetEvent::MoneyTransaction {
+            id: tx_id,
+            success: true,
+            kind: aurora_net::trans::GIFT,
+            source: alice,
+            source_group: false,
+            dest: agent,
+            dest_group: false,
+            amount: 75,
+            item: "Coffee!".into(),
+            description: "Alice paid you L$75".into(),
+        };
+        app.on_net(tx.clone(), now);
+        app.on_net(NetEvent::Balance(1075), now);
+        assert_eq!(app.balance, Some(1075));
+        assert_eq!(app.balance_change, Some((75, now)));
+
+        let sys = app.world.find(BufferKind::System).expect("system");
+        let expected = tr!(
+            "world-payments-paid-you-message",
+            name = "Alice",
+            amount = "75",
+            message = "Coffee!"
+        );
+        assert_eq!(app.world.buffers[sys].lines.back().expect("sys line").text, expected);
+        assert_eq!(app.world.buffers[im_idx].lines.back().expect("im line").text, expected);
+        assert!(app.world.buffers[im_idx].unread);
+
+        // Duplicate transaction id must not double-log.
+        let sys_count = app.world.buffers[sys].lines.len();
+        app.on_net(tx, now);
+        assert_eq!(app.world.buffers[sys].lines.len(), sys_count);
+
+        // Delta flash clears after TTL.
+        app.tick(now + BALANCE_DELTA_TTL);
+        assert_eq!(app.balance_change, None);
+
+        // "Payment" sentinel is omitted as empty message; RLVa @recvim hides custom text.
+        app.rlva = Rlva::new(true);
+        app.rlva.handle(Uuid::from_u128(50), "@recvim=n", None);
+        app.on_net(
+            NetEvent::MoneyTransaction {
+                id: Uuid::from_u128(1000),
+                success: true,
+                kind: aurora_net::trans::GIFT,
+                source: alice,
+                source_group: false,
+                dest: agent,
+                dest_group: false,
+                amount: 10,
+                item: "Secret".into(),
+                description: "paid".into(),
+            },
+            now,
+        );
+        assert_eq!(
+            app.world.buffers[sys].lines.back().expect("rlva line").text,
+            tr!("world-payments-paid-you", name = "Alice", amount = "10")
+        );
+    }
+
+    #[test]
+    fn tui_pay_resident_flow_confirmation_receipt_and_rlva() {
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let friend = Uuid::from_u128(77);
+        app.friends.form(friend);
+        app.world.set_legacy_name(friend, "Bob", "Resident");
+        app.on_net(NetEvent::Balance(250), now);
+        app.out.clear();
+
+        // Open Pay via sidebar `$` on Friends tab.
+        app.tab = Tab::Friends;
+        app.sidebar = true;
+        app.focus = Focus::Sidebar;
+        app.mode = Mode::Normal;
+        app.pick = Some(Row::Friend(friend));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.on_key(key(KeyCode::Char('$')), now);
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Pay(PayOverlay { to, stage: PayStage::Edit, .. }) if *to == friend
+        ));
+
+        // Typing an amount over balance cannot advance to confirm.
+        for c in ['5', '0', '0'] {
+            app.on_key(key(KeyCode::Char(c)), now);
+        }
+        app.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(&app.overlay, Overlay::Pay(PayOverlay { stage: PayStage::Edit, .. })));
+
+        // Quick chip + message + confirm sends PayResident.
+        app.pay_set_quick_amount(20);
+        app.on_key(key(KeyCode::Tab), now);
+        for c in "Thanks".chars() {
+            app.on_key(key(KeyCode::Char(c)), now);
+        }
+        app.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Pay(PayOverlay {
+                stage: PayStage::Confirm(20),
+                ..
+            })
+        ));
+        app.on_key(key(KeyCode::Char('y')), now);
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Pay(PayOverlay {
+                stage: PayStage::Sending { amount: 20, .. },
+                ..
+            })
+        ));
+        assert!(app.out.iter().any(|cmd| matches!(
+            cmd,
+            NetCommand::PayResident { to, group: false, amount: 20, message }
+                if *to == friend && message == "Thanks"
+        )));
+
+        // Simulator replies with transaction + updated balance.
+        app.on_net(
+            NetEvent::MoneyTransaction {
+                id: Uuid::from_u128(501),
+                success: true,
+                kind: aurora_net::trans::GIFT,
+                source: app.agent(),
+                source_group: false,
+                dest: friend,
+                dest_group: false,
+                amount: 20,
+                item: "Thanks".into(),
+                description: String::new(),
+            },
+            now,
+        );
+        app.on_net(NetEvent::Balance(230), now);
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Pay(PayOverlay {
+                stage: PayStage::Sent {
+                    amount: 20,
+                    balance: Some(230)
+                },
+                ..
+            })
+        ));
+        assert_eq!(app.balance, Some(230));
+        assert_eq!(app.balance_change, Some((-20, now)));
+        app.on_key(key(KeyCode::Enter), now);
+        assert_eq!(app.overlay, Overlay::None);
+
+        // Last paid amount is remembered on next open via `/pay`; RLVa @pay blocks opening.
+        app.input = "/pay Bob".into();
+        app.submit(now);
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Pay(PayOverlay { amount, .. }) if amount == "20"
+        ));
+        app.rlva = Rlva::new(true);
+        let obj = Uuid::from_u128(88);
+        let effects = app.rlva.handle(obj, "@pay=n", None).expect("rlva");
+        app.apply_rlva(effects, now);
+        assert_eq!(app.overlay, Overlay::None);
+        app.open_pay(friend, Some(5));
+        assert_eq!(app.overlay, Overlay::None);
     }
 }
