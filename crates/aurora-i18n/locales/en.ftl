@@ -28,10 +28,16 @@ tui-offline-preview = Offline preview: nothing is connected to a grid and nothin
 tui-help =
     aurora-tui - terminal Second Life viewer (Aurora Viewer)
     Usage: aurora-tui [USERNAME or "First Last"] [options]
+           aurora-tui --login FIRST LAST [options]
+           aurora-tui [SLURL] [options]
+      --login FIRST LAST   log in as this legacy name (password and MFA are prompted)
       -a, --account NAME   account to log in as (also names the profile)
       -p, --profile NAME   profile name, or a folder path, for its own data, cache and log
       -l, --location WHERE last, home or a secondlife:// SLurl (default: last)
-          --grid URI       login URI (default: Second Life main grid)
+          --url SLURL      start at a place (also -url and --slurl)
+          --grid GRID|URI  Agni, Aditi or a login URI (Agni by default)
+          --loginuri URI   login URI (alternative to --grid)
+          --language CODE  interface language (en, fr, ja)
           --far DISTANCE   draw distance, 32 to 1024 (default: 64)
           --bandwidth KBPS maximum bandwidth
           --rlva           turn RLVa on for this session
@@ -39,7 +45,7 @@ tui-help =
           --notices        print the copyright and dependency notices
       -h, --help           show this help
       -V, --version        show the version
-    The password and the MFA code are asked for in the terminal.
+    Passwords are never accepted as command-line arguments. The password and MFA code are prompted in the terminal.
     Without an account, you are prompted before the profile is locked.
     Global defaults: ~/.config/aurora-tui/config.toml and macros.toml.
     Each username profile has its own config.toml; CLI options take precedence.

@@ -28,10 +28,16 @@ tui-offline-preview = オフラインのプレビューです。グリッドに�
 tui-help =
     aurora-tui - 端末用のSecond Lifeビューア（Auroraビューア）
     使い方：aurora-tui [USERNAME または "First Last"] [options]
+           aurora-tui --login FIRST LAST [options]
+           aurora-tui [SLURL] [options]
+      --login FIRST LAST   この従来名でログイン（パスワードとMFAコードは入力を求めます）
       -a, --account NAME   ログインするアカウント（プロファイル名にもなります）
       -p, --profile NAME   プロファイル名、またはデータ・キャッシュ・ログ用のフォルダのパス
       -l, --location WHERE last、home、または secondlife:// のＳＬurl（既定：last）
-          --grid URI       ログインＵＲＩ（既定：Second Lifeのメイングリッド）
+          --url SLURL      指定した場所から開始（-url と --slurl も使用できます）
+          --grid GRID|URI  Agni、Aditi、またはログインＵＲＩ（既定：Agni）
+          --loginuri URI   ログインＵＲＩ（--grid の代わりに使用）
+          --language CODE  インターフェース言語（en、fr、ja）
           --far DISTANCE   描画距離、３２～１０２４（既定：６４）
           --bandwidth KBPS 最大帯域幅
           --rlva           このセッションでＲＬＶａをオンにします
@@ -39,7 +45,7 @@ tui-help =
           --notices        著作権と依存関係の表示を出力します
       -h, --help           このヘルプを表示します
       -V, --version        バージョンを表示します
-    パスワードとＭＦＡコードは端末で入力します。
+    パスワードをコマンドライン引数で指定することはできません。パスワードとＭＦＡコードは端末で入力します。
     アカウントを指定しない場合、プロファイルをロックする前に入力を求めます。
     共通設定：~/.config/aurora-tui/config.toml と macros.toml
     アカウントごとの config.toml が共通設定を上書きし、コマンドラインの指定が優先されます。

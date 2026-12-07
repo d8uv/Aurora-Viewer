@@ -37,12 +37,16 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     let args = match cli::parse(std::env::args().skip(1)) {
-        Ok(Parsed::Run(args)) => *args,
+        Ok(Parsed::Run(args)) => {
+            aurora_i18n::select("default", args.language.as_deref());
+            *args
+        }
         Ok(Parsed::Version) => {
             println!("aurora-tui {}", aurora_version::version());
             return Ok(());
         }
-        Ok(Parsed::Help) => {
+        Ok(Parsed::Help(language)) => {
+            aurora_i18n::select("default", language.as_deref());
             println!("{}", tr!("tui-help"));
             return Ok(());
         }

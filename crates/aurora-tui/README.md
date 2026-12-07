@@ -17,20 +17,26 @@ cargo run -p aurora-tui -- --help
 cargo run -p aurora-tui -- --offline                 # interface preview, no network
 cargo run -p aurora-tui -- jane --location home
 cargo run -p aurora-tui -- "Jane Doe"                # same account/profile as jane.doe
+cargo run -p aurora-tui -- --login Jane Doe --url secondlife://Ahern/128/128/30
 ```
 
 | Option | Meaning |
 |---|---|
 | `USERNAME` or `"First Last"` | account; legacy names are normalized to usernames |
+| `--login FIRST LAST` | specify a legacy name as two arguments; password and MFA are prompted, never passed on the command line |
 | `-a, --account NAME` | optional explicit form of the same account argument |
 | `-p, --profile NAME\|DIR` | profile name, or a folder for its own data, cache and log |
 | `-l, --location WHERE` | `last`, `home` or a `secondlife://` SLurl (default `last`) |
-| `--grid URI` | login URI (default: the Second Life main grid) |
+| `--url SLURL` | start at a location; also accepts `-url` and `--slurl` |
+| `--grid GRID\|URI` | select Agni, Aditi or a login URI (default Agni) |
+| `--loginuri URI` | specify a login URI directly |
+| `--language CODE` | select the interface language (`en`, `fr` or `ja`), including for `--help` |
 | `--far DISTANCE` | draw distance, 32 to 1024 m (default 64) |
 | `--bandwidth KBPS` | maximum bandwidth (default 500) |
 | `--rlva` | turn RLVa on for this session |
 | `--offline` | preview the interface without connecting |
 | `--notices` | print the copyright and dependency notices |
+| `-V, --version` | print the version; `-h, --help` prints usage |
 
 Without an account argument or configured account, the username is asked
 for **before** any profile is locked. `Jane Doe` and `jane.doe` both use the

@@ -28,10 +28,16 @@ tui-offline-preview = Aperçu hors ligne : aucune grille n’est connectée et r
 tui-help =
     aurora-tui - visionneuse Second Life en terminal (Aurora Viewer)
     Utilisation : aurora-tui [USERNAME ou "First Last"] [options]
+                   aurora-tui --login FIRST LAST [options]
+                   aurora-tui [SLURL] [options]
+      --login FIRST LAST   se connecter avec ce nom historique (mot de passe et MFA demandés)
       -a, --account NOM    compte à connecter (nomme aussi le profil)
       -p, --profile NOM    nom de profil, ou chemin d’un dossier, pour ses données, son cache et son journal
       -l, --location LIEU  last, home ou une SLurl secondlife:// (par défaut : last)
-          --grid URI       URI de connexion (par défaut : grille principale de Second Life)
+          --url SLURL      démarrer dans un lieu (aussi -url et --slurl)
+          --grid GRILLE|URI Agni, Aditi ou une URI (Agni par défaut)
+          --loginuri URI   URI de connexion (alternative à --grid)
+          --language CODE  langue de l’interface (en, fr, ja)
           --far DISTANCE   distance d’affichage, de 32 à 1024 (par défaut : 64)
           --bandwidth KBPS bande passante maximale
           --rlva           active RLVa pour cette session
@@ -39,7 +45,7 @@ tui-help =
           --notices        affiche les mentions de copyright et des dépendances
       -h, --help           affiche cette aide
       -V, --version        affiche la version
-    Le mot de passe et le code MFA sont demandés dans le terminal.
+    Le mot de passe ne peut pas être transmis comme argument. Le mot de passe et le code MFA sont demandés dans le terminal.
     Sans compte, il est demandé avant le verrouillage du profil.
     Réglages globaux : ~/.config/aurora-tui/config.toml et macros.toml.
     Chaque profil de compte a son config.toml ; les options en ligne de commande priment.
