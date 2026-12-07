@@ -52,6 +52,10 @@ const PROPS_EVERY: Duration = Duration::from_secs(1);
 const PROPS_BATCH: usize = 8;
 /// People one can teleport in front of: shout range.
 const GO_RANGE: f64 = 100.0;
+const WALK_RANGE: f64 = 20.0;
+const WALK_TICK: Duration = Duration::from_millis(100);
+const WALK_STALL: Duration = Duration::from_secs(3);
+const WALK_LIMIT: Duration = Duration::from_secs(30);
 /// A prompt does not open over a sentence being typed, nor right after a key.
 const PROMPT_QUIET: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
@@ -98,6 +102,17 @@ pub enum Row {
     Sit(Uuid),
     Person(Uuid),
     AoSet(usize),
+}
+
+/// LLAgent::autoPilot's ground movement, without flight or terrain guessing.
+/// A fixed destination prevents a moving resident from leading us indefinitely.
+struct Walk {
+    position: Vec3,
+    look_at: Vec3,
+    best_distance: f32,
+    started: Instant,
+    progress: Instant,
+    next: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +358,7 @@ pub struct App {
     group_queue: HashMap<Uuid, Vec<String>>,
     joined: HashSet<Uuid>,
     yaw: f32,
+    walk: Option<Walk>,
     teleports: HashMap<Uuid, Vec3>,
     notecards: HashMap<Uuid, String>,
     asked_items: HashSet<Uuid>,
@@ -411,6 +427,7 @@ impl App {
             group_queue: HashMap::new(),
             joined: HashSet::new(),
             yaw: login.look_at.y.atan2(login.look_at.x),
+            walk: None,
             teleports: HashMap::new(),
             notecards: HashMap::new(),
             asked_items: HashSet::new(),
@@ -805,6 +822,7 @@ impl App {
             }
             NetEvent::MainRegionChanged { handle } => {
                 if handle != self.world.region {
+                    self.stop_walk(tr!("tui-walk-cancelled"));
                     self.ao.region_changed();
                     self.inv.failed.clear();
                 }
@@ -957,7 +975,10 @@ impl App {
                     self.refresh_my_names();
                 }
             }
-            NetEvent::TeleportStarted { .. } => self.system(tr!("tui-teleport-started")),
+            NetEvent::TeleportStarted { .. } => {
+                self.stop_walk(tr!("tui-walk-cancelled"));
+                self.system(tr!("tui-teleport-started"));
+            }
             NetEvent::TeleportProgress { message, .. } if !message.is_empty() => self.system(message),
             NetEvent::TeleportFinished { .. } => self.system(tr!("tui-teleport-finished")),
             NetEvent::TeleportRegionResolved { request, result } => {
@@ -996,6 +1017,7 @@ impl App {
                 self.bell = true;
             }
             NetEvent::Disconnected { reason, .. } => {
+                self.stop_walk(tr!("tui-walk-cancelled"));
                 self.offline = true;
                 self.system(tr!("tui-disconnected", reason = reason));
                 self.bell = true;
@@ -1368,6 +1390,9 @@ impl App {
             self.system(tr!("tui-rlva-blocked"));
         }
         for e in effects {
+            if !matches!(e, Effect::Reply { .. }) {
+                self.stop_walk(tr!("tui-walk-cancelled"));
+            }
             match e {
                 Effect::Reply { channel, text } => self.out.push(NetCommand::ChatReply { message: text, channel }),
                 Effect::Sit(target) => self.out.push(NetCommand::RequestSit {
@@ -1568,7 +1593,13 @@ impl App {
     /// The named slash commands; false lets the text go out as chat.
     fn command(&mut self, word: &str, args: &str, now: Instant) -> bool {
         match word {
+            "walk" => match self.find_person(args) {
+                Some(id) => self.walk_to(id, now),
+                None => self.system(tr!("tui-usage-walk")),
+            },
+            "stop" => self.stop_walk(tr!("tui-walk-cancelled")),
             "tp" | "teleport" => {
+                self.stop_walk(tr!("tui-walk-cancelled"));
                 if !self.rlva.can_teleport() {
                     self.system(tr!("tui-rlva-blocked"));
                 } else if let Some(s) = crate::slurl::parse(args) {
@@ -1740,6 +1771,7 @@ impl App {
     /// Teleport a step in front of someone in the region, facing them
     /// (FSRadar::teleportToAvatar). A parcel landing point still wins.
     fn teleport_in_front(&mut self, id: Uuid) {
+        self.stop_walk(tr!("tui-walk-cancelled"));
         if !self.rlva.can_teleport() {
             return self.system(tr!("tui-rlva-blocked"));
         }
@@ -1757,7 +1789,97 @@ impl App {
         self.system(tr!("tui-teleport-avatar", name = name));
     }
 
+    pub fn walking(&self) -> bool {
+        self.walk.is_some()
+    }
+
+    fn walk_ready(&self) -> bool {
+        use crate::ao::State;
+        !self.offline
+            && self.quitting.is_none()
+            && !self.afk
+            && !self.world.on_object()
+            && !matches!(
+                self.ao.state,
+                Some(
+                    State::Sitting
+                        | State::GroundSit
+                        | State::Hovering
+                        | State::Flying
+                        | State::FlyingSlow
+                        | State::FlyingUp
+                        | State::FlyingDown
+                        | State::Falling
+                        | State::Jumping
+                        | State::PreJumping
+                )
+            )
+    }
+
+    fn walk_to(&mut self, id: Uuid, now: Instant) {
+        let nearby = self.world.radar().into_iter().find(|a| a.id == id);
+        let target = self.world.in_front_of(id);
+        let Some((position, look_at)) = target.filter(|(p, _)| {
+            nearby.as_ref().is_some_and(|a| !a.coarse && a.distance <= WALK_RANGE)
+                && p.is_finite()
+                && (p.z - self.world.self_position().z).abs() <= 2.0
+                && self.walk_ready()
+        }) else {
+            return self.system(tr!("tui-walk-unavailable"));
+        };
+        self.stop_walk(tr!("tui-walk-cancelled"));
+        self.walk = Some(Walk {
+            position,
+            look_at,
+            best_distance: f32::INFINITY,
+            started: now,
+            progress: now,
+            next: now,
+        });
+        self.system(tr!("tui-walk-started", name = self.world.chat_name(id)));
+        self.update_walk(now);
+    }
+
+    fn stop_walk(&mut self, message: &str) {
+        if self.walk.take().is_some() {
+            self.out.push(NetCommand::OneShotControl(control::STOP));
+            self.system(message);
+        }
+    }
+
+    fn update_walk(&mut self, now: Instant) {
+        if self.walk.is_none() {
+            return;
+        }
+        if !self.walk_ready() {
+            return self.stop_walk(tr!("tui-walk-cancelled"));
+        }
+        let Some(walk) = &mut self.walk else { return };
+        if now < walk.next {
+            return;
+        }
+        walk.next = now + WALK_TICK;
+        let delta = walk.position - self.world.self_position();
+        let distance = delta.truncate().length();
+        if !delta.is_finite() || delta.z.abs() > 2.0 {
+            return self.stop_walk(tr!("tui-walk-blocked"));
+        }
+        if distance <= 0.8 {
+            self.yaw = walk.look_at.y.atan2(walk.look_at.x);
+            return self.stop_walk(tr!("tui-walk-arrived"));
+        }
+        if distance < walk.best_distance - 0.05 {
+            walk.best_distance = distance;
+            walk.progress = now;
+        }
+        if now - walk.progress >= WALK_STALL || now - walk.started >= WALK_LIMIT {
+            return self.stop_walk(tr!("tui-walk-blocked"));
+        }
+        self.yaw = delta.y.atan2(delta.x);
+    }
+
     fn sit(&mut self, target: Uuid) {
+        self.stop_walk(tr!("tui-walk-cancelled"));
         if !self.rlva.can_sit() {
             return self.system(tr!("tui-rlva-blocked"));
         }
@@ -1783,6 +1905,7 @@ impl App {
         self.afk = afk;
         self.afk_auto = afk && auto;
         if afk {
+            self.stop_walk(tr!("tui-walk-cancelled"));
             self.afk_replied.clear();
         }
         self.out.push(NetCommand::AgentAnimationChanges {
@@ -1792,6 +1915,7 @@ impl App {
     }
 
     fn begin_quit(&mut self, now: Instant) {
+        self.stop_walk(tr!("tui-walk-cancelled"));
         if self.offline {
             self.quit = true;
             return;
@@ -1869,6 +1993,7 @@ impl App {
     // ---- clock -----------------------------------------------------------
 
     pub fn tick(&mut self, now: Instant) {
+        self.update_walk(now);
         while self.paced.front().is_some_and(|(t, _)| *t <= now) {
             if let Some((_, cmd)) = self.paced.pop_front() {
                 self.out.push(cmd);
@@ -1929,7 +2054,12 @@ impl App {
 
     /// The next instant `tick` has work at, besides the 1 Hz status tick.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.paced.front().map(|(t, _)| *t)
+        self.paced
+            .front()
+            .map(|(t, _)| *t)
+            .into_iter()
+            .chain(self.walk.as_ref().map(|w| w.next))
+            .min()
     }
 
     pub fn controls(&self) -> AgentControls {
@@ -1946,6 +2076,9 @@ impl App {
         c.camera_center = self.world.self_position() - at * 3.0 + Vec3::Z;
         c.far = self.config.far;
         let mut flags = 0;
+        if self.walk.is_some() && self.walk_ready() {
+            flags |= control::AT_POS;
+        }
         if self.afk {
             flags |= control::AWAY;
         }
@@ -2008,6 +2141,9 @@ impl App {
             return false;
         }
         self.note_activity(now);
+        if key.code == KeyCode::Esc {
+            self.stop_walk(tr!("tui-walk-cancelled"));
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             if self.quit_armed.is_some() || self.offline {
@@ -2025,6 +2161,11 @@ impl App {
             Overlay::Inspect { .. } => {
                 let id = self.inspect.unwrap_or(self.agent());
                 match key.code {
+                    KeyCode::Char('w') => {
+                        self.overlay = Overlay::None;
+                        self.walk_to(id, now);
+                        return true;
+                    }
                     KeyCode::Char('m') => {
                         self.overlay = Overlay::None;
                         self.open_im(id);
@@ -2384,6 +2525,11 @@ impl App {
             KeyCode::Char('p') if person.is_some() => {
                 if let Some(id) = person {
                     self.open_inspect(id);
+                }
+            }
+            KeyCode::Char('w') if person.is_some() => {
+                if let Some(id) = person {
+                    self.walk_to(id, now);
                 }
             }
             KeyCode::Char('m') if person.is_some() => {
@@ -2942,6 +3088,102 @@ fn push_pay_digit(amount: &mut String, digit: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_walk_to_controls_arrival_cancel_and_stall() {
+        use crate::world::Seen;
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let person = Uuid::from_u128(99);
+        app.world.seen(
+            app.world.region,
+            &[Seen {
+                full_id: person,
+                local_id: 99,
+                avatar: true,
+                position: Vec3::new(10.0, 0.0, 0.0),
+                ..Default::default()
+            }],
+        );
+        app.out.clear();
+        app.walk_to(person, now);
+        assert!(app.walking());
+        assert_eq!(app.controls().control_flags & control::AT_POS, control::AT_POS);
+        assert_eq!(app.next_deadline(), Some(now + WALK_TICK));
+        assert!(!app.out.iter().any(|c| matches!(c, NetCommand::TeleportTo { .. })));
+        app.world.position = app.walk.as_ref().unwrap().position;
+        app.tick(now + WALK_TICK);
+        assert!(!app.walking());
+        assert_eq!(app.controls().control_flags & control::AT_POS, 0);
+        assert!(app.out.iter().any(|c| matches!(c, NetCommand::OneShotControl(control::STOP))));
+
+        app.world.position = Vec3::ZERO;
+        app.walk_to(person, now);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        assert!(!app.walking());
+        app.walk_to(person, now);
+        app.tick(now + WALK_STALL);
+        assert!(!app.walking(), "blocked paths must not walk indefinitely");
+        assert_eq!(app.controls().control_flags & control::AT_POS, 0);
+        app.walk_to(person, now);
+        app.on_net(
+            NetEvent::MainRegionChanged {
+                handle: app.world.region + 256,
+            },
+            now,
+        );
+        assert!(!app.walking());
+    }
+
+    #[test]
+    fn tui_walk_to_requires_precise_say_range_and_standing() {
+        use crate::world::Seen;
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), true, now);
+        let person = Uuid::from_u128(99);
+        for (position, allowed) in [
+            (Vec3::new(20.01, 0.0, 0.0), false),
+            (Vec3::new(20.0, 0.0, 0.0), true),
+            (Vec3::new(10.0, 0.0, 3.0), false),
+        ] {
+            app.world.seen(
+                app.world.region,
+                &[Seen {
+                    full_id: person,
+                    local_id: 99,
+                    avatar: true,
+                    position,
+                    ..Default::default()
+                }],
+            );
+            app.walk_to(person, now);
+            assert_eq!(app.walking(), allowed);
+            app.stop_walk("test");
+        }
+        app.world.seen(
+            app.world.region,
+            &[Seen {
+                full_id: person,
+                local_id: 99,
+                avatar: true,
+                position: Vec3::new(10.0, 0.0, 0.0),
+                ..Default::default()
+            }],
+        );
+        app.ao.state = Some(crate::ao::State::GroundSit);
+        app.walk_to(person, now);
+        assert!(!app.walking());
+        app.ao.state = Some(crate::ao::State::Standing);
+        app.walk_to(person, now);
+        assert!(app.walking());
+        app.ao.state = Some(crate::ao::State::Sitting);
+        app.tick(now + WALK_TICK);
+        assert!(!app.walking());
+        app.ao.state = Some(crate::ao::State::Standing);
+        app.walk_to(person, now);
+        app.set_afk(true, false);
+        assert!(!app.walking());
+    }
 
     #[test]
     fn tui_ao_loads_stands_when_login_skeleton_precedes_inventory_capabilities() {

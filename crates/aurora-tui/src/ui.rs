@@ -1011,7 +1011,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(if app.tab == Tab::Go { 5 } else { 4 }),
+        Constraint::Length(5),
     ])
     .areas(inner);
 
@@ -1119,6 +1119,8 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
     let actions: &[(&str, &str, KeyCode)] = if app.tab == Tab::Go {
         &[
             ("↵", tr!("tui-action-open"), KeyCode::Enter),
+            ("w", tr!("tui-action-walk"), KeyCode::Char('w')),
+            ("Esc", tr!("tui-walk-stop"), KeyCode::Esc),
             ("A", tr!("tui-kind-ao"), KeyCode::Char('A')),
             ("S", tr!("tui-ao-sits"), KeyCode::Char('S')),
             ("C", tr!("ao-cycle"), KeyCode::Char('C')),
@@ -1128,6 +1130,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
     } else {
         &[
             ("↵", tr!("tui-action-open"), KeyCode::Enter),
+            ("w", tr!("tui-action-walk"), KeyCode::Char('w')),
             ("p", tr!("tui-tab-inspect"), KeyCode::Char('p')),
             ("m", tr!("tui-action-im"), KeyCode::Char('m')),
             ("$", tr!("tui-action-pay"), KeyCode::Char('$')),
@@ -1434,6 +1437,7 @@ fn draw_inspect(frame: &mut Frame, app: &App, scroll: usize, mouse: &mut MouseMa
     ];
     if id != app.agent() {
         inspect_actions.push(("$", tr!("tui-action-pay"), KeyCode::Char('$'), false));
+        inspect_actions.push(("w", tr!("tui-action-walk"), KeyCode::Char('w'), false));
     }
     draw_modal_actions(frame, actions, mouse, &inspect_actions);
 }
@@ -1836,6 +1840,9 @@ fn go_lines(app: &App, pick: Option<Row>, hits: &mut Vec<(usize, Row)>) -> (Vec<
     }
     lines.push(Line::raw(""));
     lines.push(header(tr!("tui-go-people")));
+    if app.walking() {
+        lines.push(Line::styled(tr!("tui-walk-active"), Style::new().fg(TEAL)));
+    }
     let people = app.go_people();
     if people.is_empty() {
         lines.push(Line::styled(tr!("tui-radar-empty"), dim()));
@@ -2108,6 +2115,45 @@ mod tests {
     fn render_mouse(app: &App, mouse: &mut MouseMap, width: u16, height: u16) {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("test backend");
         terminal.draw(|frame| draw_with_mouse(frame, app, mouse)).expect("draw");
+    }
+
+    #[test]
+    fn tui_walk_actions_are_clickable_and_cancelable() {
+        use uuid::Uuid;
+        let now = Instant::now();
+        let mut app = app();
+        let person = Uuid::from_u128(99);
+        app.world.seen(
+            app.world.region,
+            &[crate::world::Seen {
+                full_id: person,
+                local_id: 99,
+                avatar: true,
+                position: glam::Vec3::new(10.0, 0.0, 0.0),
+                ..Default::default()
+            }],
+        );
+        app.tab = Tab::Go;
+        app.pick = Some(Row::Person(person));
+        let mut mouse = MouseMap::default();
+        render_mouse(&app, &mut mouse, 100, 30);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('w')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(app.walking());
+        render_mouse(&app, &mut mouse, 100, 30);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Esc),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert!(!app.walking());
     }
 
     fn mouse_event(mouse: &mut MouseMap, app: &mut App, target: Target, kind: MouseEventKind, now: Instant) {

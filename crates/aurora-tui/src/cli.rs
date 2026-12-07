@@ -96,6 +96,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             }
             "--rlva" => out.rlva = true,
             "--offline" => out.offline = true,
+            other if !other.starts_with('-') && out.account.is_none() => out.account = Some(arg),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -140,5 +141,12 @@ mod tests {
         assert!(parse(["--bogus".to_string()]).is_err());
         assert!(parse(["--account".to_string()]).is_err());
         assert_eq!(parse(["--version".to_string()]).unwrap(), Parsed::Version);
+        assert!(parse(["jane".into(), "doe".into()]).is_err());
+    }
+
+    #[test]
+    fn tui_positional_account() {
+        assert_eq!(run(&["Jane Doe", "--rlva"]).account.as_deref(), Some("Jane Doe"));
+        assert_eq!(run(&["jane.doe"]).account.as_deref(), Some("jane.doe"));
     }
 }

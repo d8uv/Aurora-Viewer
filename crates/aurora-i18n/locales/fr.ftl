@@ -9,15 +9,25 @@ tui-action-im = IM
 tui-action-offer = Proposer TP
 tui-action-request = Demander TP
 tui-action-pay = Payer
+tui-action-walk = Marcher vers
+tui-walk-stop = Arrêter
+tui-walk-active = En marche · Échap arrête
+tui-usage-walk = Usage : /walk nom à proximité — /stop annule
+tui-walk-started = En marche vers { $name }. Échap ou /stop annule.
+tui-walk-arrived = Marche terminée.
+tui-walk-cancelled = Marche annulée.
+tui-walk-blocked = Marche arrêtée : aucun progrès ou étage différent. Demandez plutôt une téléportation.
+tui-walk-unavailable = Il faut être debout au sol et une personne localisée précisément à moins de 20 m au même étage.
 tui-action-send = Envoyer
 tui-yes = Oui
 tui-no = Non
 tui-arguments = { $error }. Utilisez --help.
 tui-terminal-required = Un terminal interactif est nécessaire. Utilisez --help pour les options non interactives.
+tui-invalid-account = Saisissez un nom de compte (first.last ou first), ou un nom historique (First Last). Pas un nom d’affichage.
 tui-offline-preview = Aperçu hors ligne : aucune grille n’est connectée et rien de ce que vous tapez n’est envoyé.
 tui-help =
     aurora-tui - visionneuse Second Life en terminal (Aurora Viewer)
-    Utilisation : aurora-tui [options]
+    Utilisation : aurora-tui [USERNAME ou "First Last"] [options]
       -a, --account NOM    compte à connecter (nomme aussi le profil)
       -p, --profile NOM    nom de profil, ou chemin d’un dossier, pour ses données, son cache et son journal
       -l, --location LIEU  last, home ou une SLurl secondlife:// (par défaut : last)
@@ -30,12 +40,14 @@ tui-help =
       -h, --help           affiche cette aide
       -V, --version        affiche la version
     Le mot de passe et le code MFA sont demandés dans le terminal.
-    Réglages : ~/.config/aurora-tui/config.toml et macros.toml.
+    Sans compte, il est demandé avant le verrouillage du profil.
+    Réglages globaux : ~/.config/aurora-tui/config.toml et macros.toml.
+    Chaque profil de compte a son config.toml ; les options en ligne de commande priment.
 tui-keys =
     INSERTION
       Entrée envoie    Échap NORMAL    Haut/Bas historique    PageUp/PageDown défile
       /w chuchoter  /s crier  /me ou : émote  /N canal  // dernier canal
-      /tp SLurl  /home  /sit nom  /stand  /groundsit  /im nom
+      /tp SLurl  /home  /walk nom  /stop  /sit nom  /stand  /groundsit  /im nom
       /tprequest et /tpoffer dans un IM  /pay [nom] [montant]  /balance
       /group nom  /outfit nom  /afk  /close  /quit  /help
       Ctrl+Espace palette (tenues, repères, notes, AO, discussions)
@@ -45,7 +57,7 @@ tui-keys =
       r radar    p profil    f amis    a aller : s’asseoir, se téléporter, AO
       s affiche ou masque le panneau
       dans le panneau : j/k g/G choisit, h/l onglet, Entrée agit sur la ligne,
-      m IM, $ payer en L$, t propose une téléportation, T demande une téléportation
+      m IM, $ payer en L$, w marcher vers (20 m), t propose une téléportation, T demande une téléportation
       n/N animation suivante/précédente    A AO oui/non    S AO assis oui/non
       C active/désactive le cycle automatique (mode et commandes dans Aller)
       o tenues    d dialogues    x se lever    z absent    ? aide
@@ -141,7 +153,7 @@ tui-textbox-hint = Entrée envoie, Échap le garde pour plus tard
 tui-prompt-hint = y oui, n non, x ignore, Échap le garde pour plus tard
 tui-tab-radar = Radar
 tui-tab-inspect = Profil
-tui-inspect-hint = j/k défile, m IM, $ payer, t propose TP, T demande TP, Échap ferme
+tui-inspect-hint = j/k défile, m IM, $ payer, w marcher vers, t propose TP, T demande TP, Échap ferme/arrête la marche
 tui-pay-hint = Tab change de champ, Entrée continue, Échap annule
 tui-pay-confirm-hint = y ou Entrée confirme, n ou Échap retour
 tui-pay-done-hint = a payer encore, Entrée ou Échap ferme

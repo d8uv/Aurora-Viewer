@@ -3,6 +3,8 @@
 
 language-name = English (UK)
 
+tui-walk-cancelled = Walk cancelled.
+
 anim-couple-face-tip = Stand Person B half a metre in front of you, facing you
 
 joystick-enable-gamepad-hint = Use a recognised gamepad for avatar movement and camera control.

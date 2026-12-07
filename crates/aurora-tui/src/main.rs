@@ -2,8 +2,8 @@ use aurora_i18n::tr;
 use aurora_net::{AssetConnections, NetClient};
 use aurora_tui::{
     app::App,
+    auth,
     cli::{self, Parsed},
-    config::Config,
     login,
     profile::Profile,
     ui,
@@ -60,14 +60,8 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other(tr!("tui-terminal-required")));
     }
     aurora_net::login::set_channel(CHANNEL);
-    let name = args
-        .profile
-        .clone()
-        .or_else(|| args.account.clone())
-        .unwrap_or_else(|| "default".into());
-    let profile = Profile::open(&name, args.profile_dir.as_deref())?;
+    let (profile, mut config) = Profile::start(&args, &Profile::config_root()?, || auth::prompt_line(tr!("tui-login-account")))?;
     profile.init_logging();
-    let mut config = Config::load(&profile.config);
     if let Some(far) = args.far {
         config.far = far;
     }
@@ -93,7 +87,7 @@ fn run() -> io::Result<()> {
             .clone()
             .or_else(|| config.grid.clone())
             .unwrap_or_else(|| aurora_net::login::SL_MAIN_GRID.to_owned());
-        let account = args.account.clone().or_else(|| config.account.clone());
+        let account = config.account.clone();
         let start = login::start_location(&args.location).map_err(io::Error::other)?;
         let login = login::run(&net, &grid, account, start)?;
         (Some(net), login)

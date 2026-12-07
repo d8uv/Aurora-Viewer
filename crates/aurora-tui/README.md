@@ -15,12 +15,14 @@ texture, mesh or audio code.
 ```sh
 cargo run -p aurora-tui -- --help
 cargo run -p aurora-tui -- --offline                 # interface preview, no network
-cargo run -p aurora-tui -- --account jane.resident --location home
+cargo run -p aurora-tui -- jane --location home
+cargo run -p aurora-tui -- "Jane Doe"                # same account/profile as jane.doe
 ```
 
 | Option | Meaning |
 |---|---|
-| `-a, --account NAME` | account to log in as (also names the profile) |
+| `USERNAME` or `"First Last"` | account; legacy names are normalized to usernames |
+| `-a, --account NAME` | optional explicit form of the same account argument |
 | `-p, --profile NAME\|DIR` | profile name, or a folder for its own data, cache and log |
 | `-l, --location WHERE` | `last`, `home` or a `secondlife://` SLurl (default `last`) |
 | `--grid URI` | login URI (default: the Second Life main grid) |
@@ -29,6 +31,11 @@ cargo run -p aurora-tui -- --account jane.resident --location home
 | `--rlva` | turn RLVa on for this session |
 | `--offline` | preview the interface without connecting |
 | `--notices` | print the copyright and dependency notices |
+
+Without an account argument or configured account, the username is asked
+for **before** any profile is locked. `Jane Doe` and `jane.doe` both use the
+`jane.doe` profile; `Jane Resident`, `jane.resident` and `jane` use `jane`.
+Use the account's legacy name, not its changeable display name.
 
 The password and MFA code are asked for in the terminal, before the
 full-screen interface starts. The login channel is `Aurora Viewer (TUI)`,
@@ -52,13 +59,13 @@ configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
 - `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
 - `r` radar · `p` inspect popup · `f` friends · `a` go · `s` show/hide the sidebar
 - In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
-  row, `p` inspect, `m` IM, `$` pay L$, `t` offer teleport, `T` request a teleport
+  row, `p` inspect, `m` IM, `$` pay L$, `w` walk to, `t` offer teleport, `T` request a teleport
 - `n`/`N` next/previous animation · `A` AO on/off · `S` AO sits on/off
 - `C` automatic cycling on/off (mode and controls in Go)
 - `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
 - `Ctrl+C` twice: log out and quit
 
-Slash commands: `/tp SLurl`, `/home`, `/sit name`, `/stand`, `/groundsit`,
+Slash commands: `/tp SLurl`, `/home`, `/walk name`, `/stop`, `/sit name`, `/stand`, `/groundsit`,
 `/im name`, `/pay [name] [amount]`, `/balance`, `/group name`, `/outfit name`,
 `/afk`, `/close`, `/quit`, `/help`.
 In an IM, `/tprequest message` asks them to teleport you (they must be
@@ -91,6 +98,19 @@ on the selected line for screen readers.
   Go's clickable controls also work from the keyboard: `A` toggles the AO,
   `S` toggles sit overrides, `N`/`n` select the previous/next animation,
   and `C` toggles automatic cycling.
+
+**Walk to** (`w` on a person in Radar, Go, Friends or Inspect, or `/walk name`)
+is a separate alternative when teleport routing sends you to a landing zone.
+It uses ordinary simulator movement, never overrides parcel access or routing.
+The person must have a precise object-update position within **20 m** (not
+just a coarse radar position), and you must be standing on the same floor
+(at most 2 m height difference), not sitting, flying or AFK. It walks to a
+fixed spot 1.5 m in front of them and stops within 0.8 m, facing them.
+**Esc** or `/stop` cancels; sitting, AFK, a teleport or a region change also
+cancels. No progress for 3 seconds, a different floor, or 30 seconds total
+stops the attempt with a message. There is no obstacle pathfinding: walls
+may block it. Requesting a teleport from someone in the scene remains the
+simplest workaround. Walk to still needs human grid testing.
 
 Mouse support is enabled automatically:
 
@@ -168,6 +188,20 @@ link handler and `~/.local/share/auroraviewer` folders are never touched, so
 twelve clients start independently of each other and of a running desktop
 viewer.
 
+The default profile name is the canonical username, not `default`. Start
+separate clients as `aurora-tui jane` and `aurora-tui john.doe`, or launch
+without arguments and enter each account when prompted. A configured global
+`account` remains a default; supply a different account to override it.
+
+On first use, the profile gets a commented **config.toml** with its account
+and examples of settings you can override. Existing files are never replaced.
+Settings precedence is **CLI > profile config > global config > built-ins**.
+Profile `macros.toml`, if present, overrides matching global macros.
+`--profile NAME` or `--profile DIR` can reopen a profile using its configured
+account without `-a`; named profiles and explicit folders still work.
+Earlier alpha folders such as `jane_doe` are not moved or deleted automatically;
+use `--profile jane_doe` to retain their paths.
+
 [`zellij-layout.kdl`](zellij-layout.kdl) opens one tab per avatar:
 
 ```sh
@@ -189,6 +223,9 @@ echo -n "$KEYRING_PASSWORD" | gnome-keyring-daemon --unlock --components=secrets
 
 Without a Secret Service nothing is stored, and the password is asked for at
 each login. There is no plain-text fallback.
+Earlier logins remembered under a legacy-name spelling rather than the
+canonical username may need to be remembered again once; the old keyring
+entries are not deleted or migrated.
 
 ## What is sent and what is skipped
 
@@ -263,6 +300,40 @@ and quick controls delegate to the extracted code without changing behavior.
 The remaining AO, RLVa and outfit integrations depend on the scene, UI and
 full `World`, so the terminal viewer carries compact adapters/ports of the
 same Firestorm rules (each file names its sources and their notices).
+
+## Cross-compiling from Linux
+
+[`cross`](https://github.com/cross-rs/cross) is a **developer tool**, not a
+viewer dependency. Install it once and run Docker (or a cross-supported Podman
+setup), then build only the TUI:
+
+```sh
+cargo install cross --locked --version 0.2.5
+bash crates/aurora-tui/build-cross.sh all
+```
+
+Or build just one target; add `--dev` for a faster development build:
+
+```sh
+bash crates/aurora-tui/build-cross.sh x86_64-unknown-linux-gnu
+bash crates/aurora-tui/build-cross.sh aarch64-unknown-linux-gnu
+bash crates/aurora-tui/build-cross.sh x86_64-pc-windows-gnu
+bash crates/aurora-tui/build-cross.sh x86_64-pc-windows-gnu --dev
+```
+
+Distribution builds use the release profile. Executables are in
+`target/cross/<target>/<target>/release/aurora-tui` (`aurora-tui.exe` for
+Windows); `--dev` uses `debug/` instead. Each target has an isolated build cache
+inside `target/cross/`: native build scripts compiled against the host's
+newer glibc cannot be reused inside older cross containers, and containers
+with different host libraries must not reuse each other's build scripts.
+These use the pinned workspace Rust toolchain. The wrapper selects the crate-local
+[`Cross.toml`](Cross.toml); it does not change desktop build settings.
+Windows uses a digest-pinned newer cross image because the stable 0.2.5 image's MinGW
+lacks Rust's `synchronization` import library. Git worktrees mount their
+shared Git metadata read-only so version provenance survives container builds.
+Source archives without Git follow the normal `AURORA_VERSION_TAG` convention.
+Compilation and offline checks are not live-grid validation on those systems.
 
 ## `archive/tui-chat` post-mortem
 

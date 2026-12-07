@@ -6,7 +6,11 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::{cli::Args, config::Config};
+use aurora_i18n::tr;
 
 pub struct Profile {
     pub name: String,
@@ -23,18 +27,78 @@ pub fn sanitize(name: &str) -> String {
         .to_lowercase()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    let s = s.trim_matches('_').to_owned();
+    let s = s.trim_matches(['_', '.']).to_owned();
     if s.is_empty() { "default".into() } else { s }
 }
 
 impl Profile {
+    pub fn config_root() -> io::Result<PathBuf> {
+        let base = directories::BaseDirs::new().ok_or_else(|| io::Error::other("no home folder"))?;
+        Ok(base.config_dir().join("aurora-tui"))
+    }
+
+    pub fn data_path(name: &str, explicit: Option<&Path>) -> io::Result<PathBuf> {
+        match explicit {
+            Some(dir) => Ok(dir.to_path_buf()),
+            None => {
+                let base = directories::BaseDirs::new().ok_or_else(|| io::Error::other("no home folder"))?;
+                Ok(base.data_local_dir().join("aurora-tui").join(sanitize(name)))
+            }
+        }
+    }
+
+    /// Resolve the account before taking the lock. A bare launch must never
+    /// reserve "default" while its user is still choosing an avatar.
+    pub fn start(args: &Args, global: &Path, mut prompt: impl FnMut() -> io::Result<String>) -> io::Result<(Profile, Config)> {
+        let selected = if args.profile.is_some() || args.profile_dir.is_some() {
+            Some(Self::data_path(
+                args.profile.as_deref().unwrap_or("default"),
+                args.profile_dir.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let initial = Config::load(global, selected.as_deref())?;
+        let account = match args.account.as_ref().or(initial.account.as_ref()) {
+            Some(name) => Some(username(name)?),
+            None if args.offline => None,
+            None => Some(username(&prompt()?)?),
+        };
+        let name = args.profile.as_deref().or(account.as_deref()).unwrap_or("offline");
+        let profile = Self::open(name, args.profile_dir.as_deref())?;
+        let mut config = Config::load(global, Some(&profile.data))?;
+        config.account = account;
+        profile.create_config(config.account.as_deref())?;
+        Ok((profile, config))
+    }
+
+    fn create_config(&self, account: Option<&str>) -> io::Result<()> {
+        let path = self.data.join("config.toml");
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        writeln!(
+            file,
+            "# Profile settings override ~/.config/aurora-tui/config.toml.\n# Command-line options override both. No passwords or MFA codes here."
+        )?;
+        if let Some(account) = account {
+            writeln!(file, "account = \"{account}\"")?;
+        }
+        writeln!(
+            file,
+            "# far = 64\n# bandwidth = 500\n# rlva = false\n# sidebar = true\n# list_names = \"legacy\""
+        )
+    }
+
     /// `explicit` is a `--profile <path>`; otherwise `name` (the profile or
     /// the account) selects `~/.local/share/aurora-tui/<name>` and
     /// `~/.cache/aurora-tui/<name>`. The shared config folder only holds the
@@ -57,7 +121,7 @@ impl Profile {
             .truncate(false)
             .write(true)
             .open(data.join("instance.lock"))?;
-        lock_exclusive(&lock).map_err(|_| io::Error::other(format!("profile '{name}' is already running ({})", data.display())))?;
+        lock_exclusive(&lock).map_err(|e| io::Error::other(format!("cannot lock profile '{name}' ({}): {e}", data.display())))?;
         Ok(Profile {
             name,
             data,
@@ -83,6 +147,22 @@ impl Profile {
     }
 }
 
+/// Accept an account username or legacy name, never a display name. Reuse
+/// aurora-net's LLCacheName::buildUsername normalization after validation.
+pub fn username(name: &str) -> io::Result<String> {
+    let parts: Vec<_> = name.trim().split(['.', ' ', '\t']).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|s| !s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || name.trim().starts_with('.')
+        || name.trim().ends_with('.')
+        || name.contains("..")
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, tr!("tui-invalid-account")));
+    }
+    Ok(aurora_net::estate::username_of(&parts.join(" ")))
+}
+
 #[cfg(unix)]
 fn lock_exclusive(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -103,8 +183,63 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(sanitize("Jane Doe"), "jane_doe");
+        assert_eq!(sanitize("jane.doe"), "jane.doe");
         assert_eq!(sanitize("../x"), "x");
         assert_eq!(sanitize("  "), "default");
+    }
+
+    #[test]
+    fn tui_username_profiles() {
+        for spelling in ["Jane Doe", "jane.doe", " Jane   Doe "] {
+            assert_eq!(username(spelling).unwrap(), "jane.doe");
+        }
+        for spelling in ["Jane", "Jane Resident", "jane.resident"] {
+            assert_eq!(username(spelling).unwrap(), "jane");
+        }
+        for invalid in ["", "../jane", "Jane Doe Extra", "Jane\nDoe", "jane..doe", ".jane"] {
+            assert!(username(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            Profile::data_path(&username("Jane Doe").unwrap(), None).unwrap(),
+            Profile::data_path(&username("jane.doe").unwrap(), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn tui_profile_prompt_config_and_lock() {
+        let root = std::env::temp_dir().join(format!("aurora-tui-start-{}", std::process::id()));
+        let global = root.join("global");
+        let data = root.join("profile");
+        fs::create_dir_all(&global).unwrap();
+        fs::write(global.join("config.toml"), "far = 48\nbandwidth = 300\n").unwrap();
+        fs::write(global.join("macros.toml"), "atk = \"/3 attack\"\n").unwrap();
+        let args = Args {
+            profile_dir: Some(data.clone()),
+            ..Args::default()
+        };
+        assert!(Profile::start(&args, &global, || Err(io::Error::other("cancelled"))).is_err());
+        assert!(!data.exists(), "prompting must happen before creating or locking a profile");
+        let (profile, config) = Profile::start(&args, &global, || Ok("Jane Doe".into())).unwrap();
+        assert_eq!(profile.name, "jane.doe");
+        assert_eq!(config.account.as_deref(), Some("jane.doe"));
+        assert_eq!(config.far, 48.0);
+        assert!(data.join("config.toml").exists());
+        assert!(Profile::start(&args, &global, || panic!("account is already configured")).is_err());
+        drop(profile);
+        fs::write(data.join("config.toml"), "account = \"jane.doe\"\nfar = 32\n").unwrap();
+        fs::write(data.join("macros.toml"), "atk = \"/3 defend\"\n").unwrap();
+        let (profile, config) = Profile::start(&args, &global, || panic!("do not prompt")).unwrap();
+        assert_eq!(config.far, 32.0);
+        assert_eq!(config.bandwidth, 300.0);
+        assert_eq!(config.macros["atk"], "/3 defend");
+        assert_eq!(
+            fs::read_to_string(data.join("config.toml")).unwrap(),
+            "account = \"jane.doe\"\nfar = 32\n"
+        );
+        drop(profile);
+        fs::write(data.join("config.toml"), "bad line").unwrap();
+        assert!(Profile::start(&args, &global, || panic!("bad config must stop startup")).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! `[section]` headers): enough for these two files without a parser crate.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,17 +209,32 @@ impl Config {
         c
     }
 
-    /// Read both files; missing files give the defaults. Errors are logged.
-    pub fn load(dir: &Path) -> Config {
-        let read = |name: &str| {
-            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    /// Profile values override global defaults; absent files are optional.
+    /// Read/parse errors are surfaced before login, even before logging starts.
+    pub fn load(global: &Path, profile: Option<&Path>) -> io::Result<Config> {
+        let read = |dir: &Path, name: &str| -> io::Result<Table> {
+            let path = dir.join(name);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Table::new()),
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+            };
             let (table, errors) = parse(&text);
-            for e in errors {
-                log::warn!("{name}: {e}");
+            if !errors.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {}", path.display(), errors.join("; ")),
+                ));
             }
-            table
+            Ok(table)
         };
-        Config::from_tables(&read("config.toml"), &read("macros.toml"))
+        let mut config = read(global, "config.toml")?;
+        let mut macros = read(global, "macros.toml")?;
+        if let Some(dir) = profile {
+            config.extend(read(dir, "config.toml")?);
+            macros.extend(read(dir, "macros.toml")?);
+        }
+        Ok(Config::from_tables(&config, &macros))
     }
 }
 

@@ -9,15 +9,25 @@ tui-action-im = IM
 tui-action-offer = Offer TP
 tui-action-request = Request TP
 tui-action-pay = Pay
+tui-action-walk = Walk to
+tui-walk-stop = Stop
+tui-walk-active = Walking · Esc stops
+tui-usage-walk = Usage: /walk nearby name — /stop cancels
+tui-walk-started = Walking to { $name }. Esc or /stop cancels.
+tui-walk-arrived = Walk finished.
+tui-walk-cancelled = Walk canceled.
+tui-walk-blocked = Walk stopped: no progress or a different floor. Request a teleport instead.
+tui-walk-unavailable = Walk to requires standing on the ground and a precisely located person within 20 m on the same floor.
 tui-action-send = Send
 tui-yes = Yes
 tui-no = No
 tui-arguments = { $error }. Use --help.
 tui-terminal-required = An interactive terminal is required. Use --help for non-interactive options.
+tui-invalid-account = Enter an account username (first.last or first), or a legacy name (First Last). Not a display name.
 tui-offline-preview = Offline preview: nothing is connected to a grid and nothing you type is sent.
 tui-help =
     aurora-tui - terminal Second Life viewer (Aurora Viewer)
-    Usage: aurora-tui [options]
+    Usage: aurora-tui [USERNAME or "First Last"] [options]
       -a, --account NAME   account to log in as (also names the profile)
       -p, --profile NAME   profile name, or a folder path, for its own data, cache and log
       -l, --location WHERE last, home or a secondlife:// SLurl (default: last)
@@ -30,12 +40,14 @@ tui-help =
       -h, --help           show this help
       -V, --version        show the version
     The password and the MFA code are asked for in the terminal.
-    Settings: ~/.config/aurora-tui/config.toml and macros.toml.
+    Without an account, you are prompted before the profile is locked.
+    Global defaults: ~/.config/aurora-tui/config.toml and macros.toml.
+    Each username profile has its own config.toml; CLI options take precedence.
 tui-keys =
     INSERT
       Enter send    Esc NORMAL    Up/Down history    PageUp/PageDown scroll
       /w whisper  /s shout  /me or : emote  /N channel  // last channel
-      /tp SLurl  /home  /sit name  /stand  /groundsit  /im name
+      /tp SLurl  /home  /walk name  /stop  /sit name  /stand  /groundsit  /im name
       /tprequest and /tpoffer in an IM  /pay [name] [amount]  /balance
       /group name  /outfit name  /afk  /close  /quit  /help
       Ctrl+Space palette (outfits, landmarks, notecards, AO, buffers)
@@ -45,7 +57,7 @@ tui-keys =
       r radar    p inspect    f friends    a go: sit, teleport to someone, AO
       s show or hide the sidebar
       in the sidebar: j/k g/G select, h/l tab, Enter acts on the row,
-      m IM, $ pay L$, t offer teleport, T request teleport
+      m IM, $ pay L$, w walk to (20 m), t offer teleport, T request teleport
       n/N next/previous animation    A AO on/off    S AO sits on/off
       C toggle auto-cycle (Go shows the cycle mode and controls)
       o outfits    d dialogs    x stand up    z AFK    ? help
@@ -141,7 +153,7 @@ tui-textbox-hint = Enter sends, Esc keeps it for later
 tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
 tui-tab-radar = Radar
 tui-tab-inspect = Inspect
-tui-inspect-hint = j/k scroll, m IM, $ pay, t offer TP, T request TP, Esc closes
+tui-inspect-hint = j/k scroll, m IM, $ pay, w walk to, t offer TP, T request TP, Esc closes/stops walking
 tui-pay-hint = Tab switch field, Enter continue, Esc cancel
 tui-pay-confirm-hint = y or Enter confirm, n or Esc back
 tui-pay-done-hint = a pay again, Enter or Esc close

@@ -9,15 +9,25 @@ tui-action-im = ＩＭ
 tui-action-offer = ＴＰを送る
 tui-action-request = ＴＰを依頼
 tui-action-pay = 支払う
+tui-action-walk = 歩いて移動
+tui-walk-stop = 停止
+tui-walk-active = 歩行中 · Esc で停止
+tui-usage-walk = 使い方：/walk 近くの名前 — /stop で中止
+tui-walk-started = { $name } へ歩いて移動します。Esc または /stop で中止します。
+tui-walk-arrived = 歩行が完了しました。
+tui-walk-cancelled = 歩行を中止しました。
+tui-walk-blocked = 進めないか階が異なるため停止しました。代わりにテレポートを頼んでください。
+tui-walk-unavailable = 地上で立っていて、同じ階の２０ｍ以内に正確な位置が分かる相手が必要です。
 tui-action-send = 送信
 tui-yes = はい
 tui-no = いいえ
 tui-arguments = { $error }。--help を参照してください。
 tui-terminal-required = 対話型の端末が必要です。対話なしのオプションは --help を参照してください。
+tui-invalid-account = アカウント名（first.last または first）、または従来の名前（First Last）を入力してください。表示名は使えません。
 tui-offline-preview = オフラインのプレビューです。グリッドには接続しておらず、入力した内容は送信されません。
 tui-help =
     aurora-tui - 端末用のSecond Lifeビューア（Auroraビューア）
-    使い方：aurora-tui [options]
+    使い方：aurora-tui [USERNAME または "First Last"] [options]
       -a, --account NAME   ログインするアカウント（プロファイル名にもなります）
       -p, --profile NAME   プロファイル名、またはデータ・キャッシュ・ログ用のフォルダのパス
       -l, --location WHERE last、home、または secondlife:// のＳＬurl（既定：last）
@@ -30,12 +40,14 @@ tui-help =
       -h, --help           このヘルプを表示します
       -V, --version        バージョンを表示します
     パスワードとＭＦＡコードは端末で入力します。
-    設定：~/.config/aurora-tui/config.toml と macros.toml
+    アカウントを指定しない場合、プロファイルをロックする前に入力を求めます。
+    共通設定：~/.config/aurora-tui/config.toml と macros.toml
+    アカウントごとの config.toml が共通設定を上書きし、コマンドラインの指定が優先されます。
 tui-keys =
     入力モード
       Enter 送信    Esc ノーマル    Up/Down 履歴    PageUp/PageDown スクロール
       /w ささやく  /s 叫ぶ  /me または : エモート  /N チャンネル  // 前回のチャンネル
-      /tp SLurl  /home  /sit 名前  /stand  /groundsit  /im 名前
+      /tp SLurl  /home  /walk 名前  /stop  /sit 名前  /stand  /groundsit  /im 名前
       ＩＭ内で /tprequest と /tpoffer  /pay [名前] [金額]  /balance
       /group 名前  /outfit 名前  /afk  /close  /quit  /help
       Ctrl+Space パレット（アウトフィット、ランドマーク、ノートカード、ＡＯ、会話）
@@ -45,7 +57,7 @@ tui-keys =
       r レーダー    p プロフィール    f フレンド    a 移動：座る、テレポート、ＡＯ
       s サイドバーの表示／非表示
       サイドバー内：j/k g/G 選択、h/l タブ、Enter 行を実行、
-      m ＩＭ、$ Ｌ＄を支払う、t テレポートを送る、T テレポートを依頼
+      m ＩＭ、$ Ｌ＄を支払う、w 歩いて移動（２０ｍ）、t テレポートを送る、T テレポートを依頼
       n/N 次／前のアニメーション    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
       C 自動切替のオン／オフ（モードと操作は「移動」に表示）
       o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
@@ -132,7 +144,7 @@ tui-textbox-hint = Enter で送信、Esc で後回し
 tui-prompt-hint = y はい、n いいえ、x 無視、Esc で後回し
 tui-tab-radar = レーダー
 tui-tab-inspect = プロフィール
-tui-inspect-hint = j/k スクロール、m ＩＭ、$ 支払う、t ＴＰを送る、T ＴＰを頼む、Esc 閉じる
+tui-inspect-hint = j/k スクロール、m ＩＭ、$ 支払う、w 歩いて移動、t ＴＰを送る、T ＴＰを頼む、Esc 閉じる・歩行停止
 tui-pay-hint = Tab 欄を切替、Enter 次へ、Esc キャンセル
 tui-pay-confirm-hint = y または Enter 確定、n または Esc 戻る
 tui-pay-done-hint = a もう一度支払う、Enter または Esc 閉じる
