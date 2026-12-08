@@ -1090,13 +1090,31 @@ impl App {
                 self.inv.apply_contents(&contents);
                 self.after_inventory(now);
             }
-            NetEvent::InventoryFetchFailed { folders, too_big, status } => {
-                log::warn!(
-                    "TUI inventory fetch failed: {} folders, status {status:?}, too_big={too_big}",
-                    folders.len()
-                );
-                if self.inv.fetch_failed(&folders) {
-                    self.system(tr!("inventory-move-loading-failed"));
+            NetEvent::InventoryFetchFailed {
+                folders,
+                too_big,
+                status,
+                read_scope,
+            } => {
+                if too_big && read_scope.is_some_and(|scope| scope.strong_count() == 0) {
+                    self.inv.fetch_failed(&folders);
+                    for folder in &folders {
+                        self.inv.failed.remove(folder);
+                    }
+                    log::debug!(
+                        target: "inventory_region_handoff",
+                        "inventory folder refusal from a superseded capability: {} folders",
+                        folders.len()
+                    );
+                    self.fetch_folders();
+                } else {
+                    log::warn!(
+                        "TUI inventory fetch failed: {} folders, status {status:?}, too_big={too_big}",
+                        folders.len()
+                    );
+                    if self.inv.fetch_failed(&folders) {
+                        self.system(tr!("inventory-move-loading-failed"));
+                    }
                 }
             }
             NetEvent::InventoryUpdated { folders, items, .. } => {
@@ -3356,6 +3374,7 @@ mod tests {
                     folders: vec![folder],
                     too_big: false,
                     status: Some(503),
+                    read_scope: None,
                 },
                 now,
             );
@@ -3390,6 +3409,60 @@ mod tests {
                     .any(|cmd| matches!(cmd, NetCommand::FetchInventory { folders, .. } if folders == &[folder]))
             );
         }
+    }
+
+    #[test]
+    fn tui_retries_inventory_refusal_from_an_expired_capability() {
+        use aurora_net::inventory::InvFolder;
+        use std::sync::Arc;
+
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let folder = Uuid::from_u128(10);
+        app.inv.apply_folders(&[InvFolder {
+            id: folder,
+            parent: app.inv.root,
+            name: "My Outfits".into(),
+            type_default: inventory::FT_MY_OUTFITS,
+            ..Default::default()
+        }]);
+        let caps = Arc::new(HashMap::from([(
+            "InventoryAPIv3".into(),
+            "https://example.invalid/inventory".into(),
+        )]));
+        let next_region = app.world.region + 1;
+        app.on_net(
+            NetEvent::Capabilities {
+                handle: app.world.region,
+                caps: caps.clone(),
+            },
+            now,
+        );
+        assert!(app.inv.pending.contains(&folder));
+        app.on_net(NetEvent::MainRegionChanged { handle: next_region }, now);
+        app.on_net(NetEvent::Capabilities { handle: next_region, caps }, now);
+        app.out.clear();
+
+        let old_scope = Arc::new(());
+        let read_scope = Arc::downgrade(&old_scope);
+        drop(old_scope);
+        app.on_net(
+            NetEvent::InventoryFetchFailed {
+                folders: vec![folder],
+                too_big: true,
+                status: Some(403),
+                read_scope: Some(read_scope),
+            },
+            now,
+        );
+
+        assert!(app.inv.pending.contains(&folder));
+        assert!(!app.inv.failed.contains(&folder));
+        assert!(
+            app.out
+                .iter()
+                .any(|cmd| matches!(cmd, NetCommand::FetchInventory { folders, .. } if folders == &[folder]))
+        );
     }
 
     #[test]

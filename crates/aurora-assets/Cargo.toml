@@ -25,8 +25,9 @@ parry3d = { version = "0.31.1", optional = true }
 # the tree through the voice stack (webrtc), ISC / MIT / Apache-2.0
 ring = "0.17.14"
 aurora-llsd = { path = "../aurora-llsd" }
-# The texture decoder (JPEG 2000); openjpeg-sys stays for what it refuses
-# and for encoding
+# JPEG 2000 codecs are part of the visual feature. Protocol-only users such
+# as aurora-tui do not download or decode textures.
+pnj2k = { version = "0.3.0", optional = true }
 aurora-j2k = { path = "../aurora-j2k", optional = true }
 
 [build-dependencies]
@@ -46,6 +47,7 @@ visual = [
     "dep:meshopt",
     "dep:openjpeg-sys",
     "dep:parry3d",
+    "dep:pnj2k",
     "dep:rayon",
     "dep:vorbis_rs",
     "dep:zopfli",
