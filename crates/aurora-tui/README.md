@@ -47,36 +47,74 @@ The password and MFA code are asked for in the terminal, before the
 full-screen interface starts. The login channel is `Aurora Viewer (TUI)`,
 so these sessions are told apart from the desktop viewer's.
 
-## Keys
+## Keys and commands
 
-Two modes, Helix/Vim style. No key that Zellij uses in its default
-configuration is bound (`Ctrl+p/t/n/h/s/o/q/g`, `Alt+h/j/k/l/n/f/i/o`).
+There are no modes: you are always typing in the composer, and a letter is
+text, never a command. Everything else is reachable three ways, and each one
+shows you the others:
 
-**INSERT** (default, typing in the composer)
+1. **Type `/`.** A menu lists the commands as you type: `Tab` or `Enter`
+   completes the highlighted one, `Up`/`Down` choose, `Esc` hides it. A word
+   that is not a command is refused with a suggestion (`/hom` offers `/home`);
+   it is never spoken or sent as an IM. `/say /text` sends a line that starts
+   with a slash exactly as typed.
+2. **The palette** (`F2`, `Ctrl+Space` or `/palette`): type to find a command,
+   a person, an outfit, a landmark, a notecard, an AO set or a chat, then
+   `Enter`.
+3. **The mouse and the sidebar**: click, or `F3` and the arrow keys. `Enter`
+   on a person opens a menu of what you can do to them (a letter or
+   `Up`/`Down` + `Enter`); a double-click does the usual action at once.
 
-- `Enter` send · `Esc` NORMAL · `Up`/`Down` sent history · `PageUp`/`PageDown` scroll
-- `/w text` whisper (10 m) · `/s text` shout (100 m) · `/me` or a leading `:` emote
-- `/3 text`, `/-999 text` script channels · `// text` the last channel used
-- `Ctrl+Space` palette: outfits, landmarks, notecards, AO sets, buffers
+Every action is a command with a name, so the three ways cannot drift apart:
+`/help` lists them (`F1`), `/help pay` describes one, and the palette shows
+each command's typed form beside its description.
 
-**NORMAL**
+| Key | Does |
+|---|---|
+| `Enter` | send (`Alt+Enter` or `Shift+Enter`: new line) |
+| `Up`/`Down`, `PageUp`/`PageDown` | sent history, scroll back |
+| `Tab` | complete a command or a nearby name |
+| `Esc` | back out: hide a menu, close a window, stop walking, clear a search, leave the sidebar |
+| `F1` / `F2` / `F3` | help / palette / sidebar focus |
+| `Alt+1`–`Alt+9`, `Alt+a`, `F5`/`F6` | chat number, next unread chat, previous/next chat |
+| `Ctrl+C` twice | log out and quit |
 
-- `i` or `Enter` INSERT · `1`–`9` buffer · `[` `]` previous/next · `Tab` next unread
-- `j`/`k`, `g`/`G`, `PageUp`/`PageDown` scroll · `/` search · `c` close buffer
-- `r` radar · `p` inspect popup · `f` friends · `a` go · `s` show/hide the sidebar
-- In the sidebar: `j`/`k`, `g`/`G` select, `h`/`l` tab, `Enter` acts on the
-  row, `p` inspect, `m` IM, `$` pay L$, `w` walk to, `t` offer teleport, `T` request a teleport
-- `n`/`N` next/previous animation · `A` AO on/off · `S` AO sits on/off
-- `C` automatic cycling on/off (mode and controls in Go)
-- `o` outfits · `d` dialogs · `x` stand up · `z` AFK · `?` help
-- `Ctrl+C` twice: log out and quit
+Chat syntax is the viewers' own and is not a command: `/w text` whisper
+(10 m), `/s text` shout (100 m), `/me text` or a leading `:` emote,
+`/3 text` and `/-999 text` script channels, `// text` the last channel used.
 
-Slash commands: `/tp SLurl`, `/home`, `/walk name`, `/stop`, `/sit name`, `/stand`, `/groundsit`,
-`/im name`, `/pay [name] [amount]`, `/balance`, `/group name`, `/outfit name`,
-`/afk`, `/close`, `/quit`, `/help`.
-In an IM, `/tprequest message` asks them to teleport you (they must be
-online, as in Firestorm), `/tpoffer message` offers them a teleport, and
-`/pay [amount]` opens the payment dialog for that resident.
+| Command | What it does |
+|---|---|
+| `/help [command]` | the keys and commands, or one command |
+| `/im name`, `/group name` | open an IM or a group chat |
+| `/pay [name] [amount]` · `/balance` | pay L$ (in an IM, the other person) · show your balance |
+| `/tp SLurl` (`/teleport`) · `/home` (`/tph`) | teleport to a place · home |
+| `/walk name` · `/stop` | walk to someone nearby (`Esc` also cancels) · stop |
+| `/sit [seat]` · `/stand` · `/groundsit` | sit on a seat, stand, sit on the ground |
+| `/tpoffer [uuid] [message]` · `/tprequest [message]` | offer a teleport · ask someone to teleport you (in their IM) |
+| `/who [name]` (`/inspect`) | the Inspect window |
+| `/outfit [name]` · `/ao [on\|off\|sits\|cycle\|next\|prev\|set name]` | wear an outfit (no name opens the picker) · the animation overrider |
+| `/afk` · `/dialogs` · `/close` · `/quit` (`/logout`) | away · open the oldest waiting dialog · close this chat · log out |
+| `/radar` · `/friends` · `/go` · `/sidebar [on\|off]` | show a sidebar tab, show or hide the sidebar |
+| `/find [text]` · `/palette [text]` · `/say text` | filter the chat · the palette · send exactly as typed |
+
+A macro (`macros.toml`, below) shows in the `/` menu with its expansion. A
+macro with the name of a built-in command replaces it.
+
+Only `/tph` is taken from Firestorm's chat-bar names so far (and `/tpoffer`
+accepts the UUID first, as Firestorm's `/offertp` does). Not ported yet:
+`/gtp`, `/cao`, `/calc`, `/rolld`, `/key2name`, `/mapto` and an `/offertp`
+alias.
+
+The old vim-style keys are still there for those who want them: set
+`keys = "vim"` in `config.toml` (see Configuration). Esc then leaves typing
+for NORMAL, where single letters run commands as before (`i` or `Enter`
+types again, `?` lists the keys), and the mode shows beside the composer.
+The chords above work in both keymaps. The default keymap binds nothing that
+Zellij's default configuration uses (`Ctrl+g/q/p/n/s/o/t/h/b`,
+`Alt+f/n/i/o/h/j/k/l` and `Alt+[ ] = - + p`, the arrow chords). On macOS,
+`Alt` chords need the terminal's "Option as Meta" setting; if an input
+method takes `Ctrl+Space`, use `F2`.
 
 There is no walking with the arrow keys: the sidebar lists places instead,
 each one read as a single line of plain text, and the terminal cursor sits
@@ -84,28 +122,29 @@ on the selected line for screen readers.
 
 - **Radar**: nearby avatars by range, using their account's legacy name by
   default ("Fae Charm, 12 m north-east, 3 m up, sitting, typing") so lists stay
-  compact, uniform and readable. `Enter` opens Inspect.
-- **Inspect popup** (`p`, or `Enter` on a radar row): all three levels of Second Life identity — display name,
+  compact, uniform and readable. `Enter` opens the person's menu.
+- **Inspect popup** (`/who name`, or Inspect in the menu): all three levels of Second Life identity — display name,
   legacy name + username, and avatar UUID — plus place, friend state and the
-  hover text of their attachments (titlers). Scroll with `j`/`k` or the mouse
-  wheel; `Esc` returns to the same sidebar tab and selection. IM and teleport
-  actions remain available in the popup.
+  hover text of their attachments (titlers). Scroll with `Up`/`Down`,
+  `PageUp`/`PageDown` or the mouse wheel; `Esc` returns to the same sidebar tab
+  and selection. IM, pay and teleport actions stay available in the popup.
 - **Friends**: online first, then alphabetically by account name. `Enter` opens
-  an IM, `p` inspects, `T` opens an IM ready to send `/tprequest`, `t` offers
-  a teleport. Chat transcripts, IM headers and the status bar show the
+  the person's menu (IM first; Request TP opens an IM ready to send
+  `/tprequest`, Offer TP offers a teleport). Chat transcripts, IM headers and the status bar show the
   complete Firestorm-style name (`Display Name (username)`, omitting a
   redundant `(username)` when both match, such as `Kit Ristow`).
 - **Go**: things to sit on, named after their object ("Bar stool: Left seat,
   sit: Relax, text: …") with where they are; until the simulator sends the
-  object's name the line says so. Then people within 100 m: `Enter`
-  teleports 1.5 m in front of them, facing them (a parcel landing point can
-  still move you). Then the AO sets, the confirmed playing animation and
+  object's name the line says so. Then people within 100 m: their menu
+  starts with a teleport 1.5 m in front of them, facing them (a parcel
+  landing point can still move you); `Enter` on a seat sits. Then the AO sets, the confirmed playing animation and
   cycle mode. The header shows only **AO: On** or **AO: Off**.
-  Go's clickable controls also work from the keyboard: `A` toggles the AO,
-  `S` toggles sit overrides, `N`/`n` select the previous/next animation,
-  and `C` toggles automatic cycling.
+  Go's clickable controls are commands too: `/ao` toggles the AO, `/ao sits`
+  the sit overrides, `/ao prev` and `/ao next` select the previous/next
+  animation, `/ao cycle` toggles automatic cycling and `/ao set name` picks
+  a set.
 
-**Walk to** (`w` on a person in Radar, Go, Friends or Inspect, or `/walk name`)
+**Walk to** (in a person's menu, the **Walk to** button, or `/walk name`)
 is a separate alternative when teleport routing sends you to a landing zone.
 It uses ordinary simulator movement, never overrides parcel access or routing.
 The person must have a precise object-update position within **20 m** (not
@@ -143,12 +182,15 @@ Pacific daylight-saving transitions, regardless of the host's time zone.
 
 Script dialogs, text boxes, link requests, permission requests, inventory offers and
 teleport lures are queued. They never take the keyboard while the composer
-holds text: the status bar shows `Dlg: N`, and `d` opens the oldest. In a
+holds text: the status bar shows how many are waiting; click it or type `/dialogs` to open the oldest. In a
 dialog, `1`–`9`, `0`, `a`, `b` pick buttons laid out as Second Life does
 (three columns, bottom to top); `Esc` puts it back in the queue.
 Link requests show the message and URL; `y` or **Open link** opens an
-HTTP(S) URL with the local system's `xdg-open` (which requires a configured
-browser), and `n` declines. Opening never happens without your confirmation.
+HTTP(S) URL on the machine running the viewer, and `n` declines. `c` or
+**Copy link** sends the URL to the terminal clipboard using OSC 52 without
+closing the request. This works over SSH when Zellij and the local terminal
+allow clipboard writes; some terminals disable or ask permission for them.
+Opening never happens without your confirmation.
 
 ## Configuration
 
@@ -161,6 +203,7 @@ bandwidth = 300
 rlva = false
 split_delay_ms = 375
 sidebar = true
+keys = "chat"          # "chat" (default, no modes) or "vim" (INSERT/NORMAL modes)
 list_names = "legacy"  # "legacy" (default), "username", "display" or "complete"
 
 [afk]

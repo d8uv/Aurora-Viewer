@@ -3,8 +3,10 @@
 //! sidebar takes at most half the width.
 
 use crate::app::{
-    App, Focus, Mode, Overlay, PAY_QUICK_AMOUNTS, PayField, PayOverlay, PayStage, Row, Tab, format_lindens, parse_pay_amount,
+    App, Focus, Mode, Overlay, PAY_QUICK_AMOUNTS, PayField, PayOverlay, PayStage, PersonAct, Row, Tab, format_lindens, parse_pay_amount,
 };
+use crate::commands::{self, Cmd};
+use crate::config::Keymap;
 use crate::dialogs::{self, Kind};
 use crate::world::{Band, BufferKind, Line as ChatLine, LineKind};
 use aurora_i18n::tr;
@@ -67,13 +69,27 @@ enum Target {
     Tab(Tab),
     Row(Row),
     Composer,
-    Input { start: usize, end: usize },
+    Input {
+        start: usize,
+        end: usize,
+    },
     Send,
     Chats,
     Transcript,
     Sidebar,
     Key(KeyCode),
     Palette(usize),
+    /// A row of the `/command` menu above the composer.
+    Menu(usize),
+    /// A row of the actions menu of a person.
+    Action(usize),
+    Cmd(Cmd),
+    /// `/ao <this>`.
+    Ao(&'static str),
+    /// A button that acts on the selected person.
+    Act(PersonAct),
+    /// The row's usual action.
+    Open,
     Balance,
     PayQuick(i32),
     PayField(PayField),
@@ -127,7 +143,14 @@ impl MouseMap {
                 app.note_activity(now);
                 let up = event.kind == MouseEventKind::ScrollUp;
                 let code = match (&app.overlay, target) {
-                    (Overlay::Palette { .. } | Overlay::Notecard { .. } | Overlay::Inspect { .. }, _) => {
+                    (
+                        Overlay::Palette { .. }
+                        | Overlay::Notecard { .. }
+                        | Overlay::Inspect { .. }
+                        | Overlay::Help { .. }
+                        | Overlay::Actions { .. },
+                        _,
+                    ) => {
                         if up {
                             KeyCode::Up
                         } else {
@@ -135,8 +158,7 @@ impl MouseMap {
                         }
                     }
                     (Overlay::None, Target::Row(_) | Target::Sidebar | Target::Tab(_)) => {
-                        app.focus = Focus::Sidebar;
-                        app.mode = Mode::Normal;
+                        app.focus_sidebar();
                         if up { KeyCode::Up } else { KeyCode::Down }
                     }
                     (Overlay::None, Target::Buffer(_)) => {
@@ -169,8 +191,7 @@ impl MouseMap {
                     Target::Buffer(i) => app.switch(i),
                     Target::Tab(tab) => {
                         app.tab = tab;
-                        app.focus = Focus::Sidebar;
-                        app.mode = Mode::Normal;
+                        app.focus_sidebar();
                         app.pick = None;
                     }
                     Target::Row(row) => {
@@ -178,16 +199,12 @@ impl MouseMap {
                             return;
                         }
                         app.pick = Some(row);
-                        app.focus = Focus::Sidebar;
-                        app.mode = Mode::Normal;
+                        app.focus_sidebar();
                         if double {
-                            app.on_key(key(KeyCode::Enter), now);
+                            app.default_action(now);
                         }
                     }
-                    Target::Composer => {
-                        app.focus = Focus::Chat;
-                        app.mode = Mode::Insert;
-                    }
+                    Target::Composer => app.focus_composer(),
                     Target::Input { start, end } => {
                         if !app.input.is_char_boundary(start) || !app.input.is_char_boundary(end) {
                             return;
@@ -195,13 +212,11 @@ impl MouseMap {
                         let rect = self.targets.iter().find(|(_, t)| *t == target).map(|(r, _)| *r);
                         let column = rect.map_or(0, |r| usize::from(event.column.saturating_sub(r.x)));
                         app.cursor = cursor_at_column(&app.input, start, end, column);
-                        app.focus = Focus::Chat;
-                        app.mode = Mode::Insert;
+                        app.focus_composer();
                     }
                     Target::Send => {
-                        app.mode = Mode::Insert;
-                        app.focus = Focus::Chat;
-                        app.on_key(key(KeyCode::Enter), now);
+                        app.focus_composer();
+                        app.submit(now);
                     }
                     Target::Chats => {
                         app.overlay = Overlay::Palette {
@@ -210,16 +225,21 @@ impl MouseMap {
                             filter: crate::app::Filter::Buffers,
                         };
                     }
-                    Target::Transcript => {
-                        app.focus = Focus::Chat;
-                    }
+                    Target::Transcript => app.focus_composer(),
                     Target::Key(code) => {
-                        if app.overlay == Overlay::None {
-                            app.focus = Focus::Sidebar;
-                            app.mode = Mode::Normal;
-                        }
                         app.on_key(key(code), now);
                     }
+                    Target::Menu(i) => app.menu_pick(i),
+                    Target::Action(i) => {
+                        if let Overlay::Actions { selected, .. } = &mut app.overlay {
+                            *selected = i;
+                            app.on_key(key(KeyCode::Enter), now);
+                        }
+                    }
+                    Target::Cmd(cmd) => app.run_command(cmd, "", now),
+                    Target::Ao(args) => app.ao_command(args, now),
+                    Target::Act(act) => app.act_on_picked(act, now),
+                    Target::Open => app.default_action(now),
                     Target::Palette(i) => {
                         if let Overlay::Palette { selected, .. } = &mut app.overlay {
                             *selected = i;
@@ -383,6 +403,7 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
     draw_typing(frame, app, typing);
     mouse.add(composer, Target::Composer);
     draw_composer(frame, app, composer, mouse);
+    draw_command_menu(frame, app, composer, mouse);
     if app.overlay != Overlay::None {
         mouse.targets.clear();
         mouse.add(area, Target::Sidebar);
@@ -400,9 +421,11 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         }
         Overlay::Inspect { scroll } => draw_inspect(frame, app, *scroll, mouse),
         Overlay::Pay(pay) => draw_pay(frame, app, pay, mouse),
-        Overlay::Help => {
-            let lines: Vec<Line> = tr!("tui-keys").lines().map(|l| Line::raw(l.to_owned())).collect();
-            draw_text_overlay(frame, tr!("tui-help-title"), lines, 0, tr!("tui-close-hint"), mouse);
+        Overlay::Actions { target, items, selected } => draw_actions(frame, app, *target, items, *selected, mouse),
+        Overlay::Help { scroll } => {
+            let text = commands::help_text(app.config.keys == Keymap::Vim);
+            let lines: Vec<Line> = text.lines().map(|l| Line::raw(l.to_owned())).collect();
+            draw_text_overlay(frame, tr!("tui-help-title"), lines, *scroll, tr!("tui-help-hint"), mouse);
         }
     }
 }
@@ -540,13 +563,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
         if let Some(rect) = dialog_rect {
             let clipped = rect.intersection(left_area);
             if clipped.width > 0 {
-                mouse.add(clipped, Target::Key(KeyCode::Char('d')));
+                mouse.add(clipped, Target::Cmd(Cmd::Dialogs));
             }
         }
     } else {
         frame.render_widget(Paragraph::new(Line::from(left)).style(bar_style), area);
         if let Some(rect) = dialog_rect {
-            mouse.add(rect, Target::Key(KeyCode::Char('d')));
+            mouse.add(rect, Target::Cmd(Cmd::Dialogs));
         }
     }
 }
@@ -874,30 +897,44 @@ fn cursor_at_column(text: &str, start: usize, end: usize, column: usize) -> usiz
 
 fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
     let [head, input] = Layout::vertical([Constraint::Length(1), Constraint::Length(COMPOSER_ROWS as u16)]).areas(area);
-    let (mode, mode_style) = match app.mode {
+    // Only the vim keymap has modes to name.
+    let mode = (app.config.keys == Keymap::Vim).then(|| match app.mode {
         Mode::Insert => (tr!("tui-insert"), Style::new().fg(ON_BRIGHT).bg(TEAL)),
         Mode::Normal => (tr!("tui-normal"), Style::new().fg(ON_ACCENT).bg(VIOLET)),
-    };
+    });
+    let typing = app.composer_has_focus();
     let buffer = &app.world.buffers[app.current];
     let (sigil, sigil_color) = buffer_sigil(buffer.kind);
-    let mut spans = vec![
-        Span::styled(format!(" {mode} "), mode_style.add_modifier(Modifier::BOLD)),
-        Span::styled("  ", Style::new().bg(BAR)),
-        Span::styled(
-            format!("{sigil} "),
-            Style::new().fg(sigil_color).bg(BAR).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(buffer.title.clone(), Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD)),
-    ];
+    let mut spans = Vec::new();
+    if let Some((label, style)) = mode {
+        spans.push(Span::styled(format!(" {label} "), style.add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled("  ", Style::new().bg(BAR)));
+    } else {
+        spans.push(Span::styled(" ", Style::new().bg(BAR)));
+    }
+    spans.push(Span::styled(
+        format!("{sigil} "),
+        Style::new().fg(sigil_color).bg(BAR).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        buffer.title.clone(),
+        Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD),
+    ));
     if !app.dialogs.is_empty() && app.overlay == Overlay::None {
+        let count = app.dialogs.len() as i64;
+        let waiting = if app.config.keys == Keymap::Vim {
+            tr!("tui-dialog-waiting", count = count)
+        } else {
+            tr!("tui-dialog-pending", count = count)
+        };
         spans.push(Span::styled("  ", Style::new().bg(BAR)));
         spans.push(Span::styled(
-            format!(" ● {} ", tr!("tui-dialog-waiting", count = app.dialogs.len() as i64)),
+            format!(" ● {waiting} "),
             Style::new().fg(AMBER).bg(MENTION_BG).add_modifier(Modifier::BOLD),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(BAR)), head);
-    let chats_x = head.x + Span::raw(mode).width() as u16 + 3;
+    let chats_x = head.x + mode.map_or(0, |(label, _)| Span::raw(label).width() as u16 + 2) + 1;
     let send_label = format!(" ↵ {} ", tr!("tui-action-send"));
     let send_width = (Span::raw(&send_label).width() as u16).min(head.width);
     let chats = Rect::new(
@@ -939,26 +976,123 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap)
         start = end + usize::from(app.input.as_bytes().get(end) == Some(&b'\n'));
     }
     let prompt_style = Style::new()
-        .fg(if app.mode == Mode::Insert { VIOLET_LIGHT } else { MUTED_DIM })
+        .fg(if typing { VIOLET_LIGHT } else { MUTED_DIM })
         .bg(FIELD)
         .add_modifier(Modifier::BOLD);
+    let placeholder = app.input.is_empty() && typing && app.overlay == Overlay::None;
     let shown: Vec<Line> = rows
         .iter()
         .enumerate()
         .skip(first)
         .take(COMPOSER_ROWS)
         .map(|(i, r)| {
-            Line::from(vec![
-                Span::styled(if i == 0 { "❯ " } else { "  " }, prompt_style),
-                Span::styled(r.clone(), field_style),
-            ])
+            let text = if placeholder && i == 0 {
+                Span::styled(tr!("tui-composer-hint"), Style::new().fg(MUTED_DIM).bg(FIELD))
+            } else {
+                Span::styled(r.clone(), field_style)
+            };
+            Line::from(vec![Span::styled(if i == 0 { "❯ " } else { "  " }, prompt_style), text])
         })
         .collect();
     frame.render_widget(Paragraph::new(shown).style(field_style), input);
-    if app.mode == Mode::Insert && app.overlay == Overlay::None && !app.searching {
+    if typing && app.overlay == Overlay::None && !app.searching {
         let x = input.x + 2 + u16::try_from(col).unwrap_or(0);
         let y = input.y + u16::try_from(row - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x.min(input.right().saturating_sub(1)), y));
+    }
+}
+
+/// The commands (and macros) a half-typed `/word` could be, over the bottom of
+/// the transcript. Every row is clickable; Tab or Enter completes the chosen one.
+fn draw_command_menu(frame: &mut Frame, app: &App, composer: Rect, mouse: &mut MouseMap) {
+    let items = app.menu_items();
+    if items.is_empty() || composer.width < 12 {
+        return;
+    }
+    let rows = items.len().min(8).min(usize::from(composer.y.saturating_sub(2)));
+    if rows == 0 {
+        return;
+    }
+    let area = Rect::new(composer.x, composer.y - rows as u16 - 1, composer.width.min(84), rows as u16 + 1);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+    let selected = app.menu.selected.min(items.len() - 1);
+    let top = (selected + 1).saturating_sub(rows);
+    let typed = |i: usize| match items[i].usage.as_str() {
+        "" => format!("/{}", items[i].name),
+        usage => format!("/{} {usage}", items[i].name),
+    };
+    let column = (0..items.len())
+        .map(|i| Span::raw(typed(i)).width())
+        .max()
+        .unwrap_or(0)
+        .min(usize::from(area.width) * 2 / 3);
+    for (row, i) in (top..items.len()).take(rows).enumerate() {
+        let rect = Rect::new(area.x, area.y + row as u16, area.width, 1);
+        let on = i == selected;
+        let bg = if on { RAISED } else { PANEL };
+        let label = truncate_display(&typed(i), column);
+        let pad = " ".repeat(column.saturating_sub(Span::raw(&label).width()) + 2);
+        let room = usize::from(area.width).saturating_sub(column + 5);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(if on { " ▎" } else { "  " }, Style::new().fg(VIOLET).bg(bg)),
+                Span::styled(
+                    label,
+                    Style::new()
+                        .fg(if on { VIOLET_PALE } else { VIOLET_LIGHT })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(pad, Style::new().bg(bg)),
+                Span::styled(truncate_display(&items[i].help, room), Style::new().fg(MUTED).bg(bg)),
+            ]))
+            .style(Style::new().bg(bg)),
+            rect,
+        );
+        mouse.add(rect, Target::Menu(i));
+    }
+    let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("  {}", tr!("tui-command-menu-hint")),
+            Style::new().fg(MUTED_DIM).bg(PANEL),
+        )),
+        hint,
+    );
+}
+
+/// What can be done to a person: letter or arrows and Enter, or a click.
+fn draw_actions(frame: &mut Frame, app: &App, target: uuid::Uuid, items: &[PersonAct], selected: usize, mouse: &mut MouseMap) {
+    let width = frame.area().width.saturating_sub(4).min(44);
+    let height = (items.len() as u16).saturating_add(2);
+    let title = truncate_display(&app.world.chat_name(target), usize::from(width).saturating_sub(6));
+    let inner = overlay_block(frame, &title, tr!("tui-actions-hint"), width, height, mouse);
+    for (i, act) in items.iter().enumerate() {
+        if i as u16 >= inner.height {
+            break;
+        }
+        let rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        let on = i == selected;
+        let bg = if on { RAISED } else { PANEL };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", act.key()),
+                    Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {}", act.label()),
+                    Style::new()
+                        .fg(INK)
+                        .bg(bg)
+                        .add_modifier(if on { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ]))
+            .style(Style::new().bg(bg)),
+            rect,
+        );
+        mouse.add(rect, Target::Action(i));
     }
 }
 
@@ -1116,42 +1250,52 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
 
     let [act_rule, act_body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(actions_area);
     draw_rule(frame, act_rule, BORDER);
-    let actions: &[(&str, &str, KeyCode)] = if app.tab == Tab::Go {
-        &[
-            ("↵", tr!("tui-action-open"), KeyCode::Enter),
-            ("w", tr!("tui-action-walk"), KeyCode::Char('w')),
-            ("Esc", tr!("tui-walk-stop"), KeyCode::Esc),
-            ("A", tr!("tui-kind-ao"), KeyCode::Char('A')),
-            ("S", tr!("tui-ao-sits"), KeyCode::Char('S')),
-            ("C", tr!("ao-cycle"), KeyCode::Char('C')),
-            ("N", tr!("tui-ao-previous"), KeyCode::Char('N')),
-            ("n", tr!("tui-ao-next"), KeyCode::Char('n')),
+    // Only the vim keymap has keys to show on the buttons.
+    let key = |k: &'static str| (app.config.keys == Keymap::Vim).then_some(k);
+    let buttons: Vec<(Option<&str>, &str, Target)> = if app.tab == Tab::Go {
+        vec![
+            (key("↵"), tr!("tui-action-open"), Target::Open),
+            (key("w"), tr!("tui-action-walk"), Target::Act(PersonAct::Walk)),
+            (key("Esc"), tr!("tui-walk-stop"), Target::Cmd(Cmd::Stop)),
+            (key("A"), tr!("tui-kind-ao"), Target::Ao("")),
+            (key("S"), tr!("tui-ao-sits"), Target::Ao("sits")),
+            (key("C"), tr!("ao-cycle"), Target::Ao("cycle")),
+            (key("N"), tr!("tui-ao-previous"), Target::Ao("prev")),
+            (key("n"), tr!("tui-ao-next"), Target::Ao("next")),
         ]
     } else {
-        &[
-            ("↵", tr!("tui-action-open"), KeyCode::Enter),
-            ("w", tr!("tui-action-walk"), KeyCode::Char('w')),
-            ("p", tr!("tui-tab-inspect"), KeyCode::Char('p')),
-            ("m", tr!("tui-action-im"), KeyCode::Char('m')),
-            ("$", tr!("tui-action-pay"), KeyCode::Char('$')),
-            ("t", tr!("tui-action-offer"), KeyCode::Char('t')),
-            ("T", tr!("tui-action-request"), KeyCode::Char('T')),
+        vec![
+            (key("↵"), tr!("tui-action-open"), Target::Open),
+            (key("w"), tr!("tui-action-walk"), Target::Act(PersonAct::Walk)),
+            (key("p"), tr!("tui-tab-inspect"), Target::Act(PersonAct::Inspect)),
+            (key("m"), tr!("tui-action-im"), Target::Act(PersonAct::Im)),
+            (key("$"), tr!("tui-action-pay"), Target::Act(PersonAct::Pay)),
+            (key("t"), tr!("tui-action-offer"), Target::Act(PersonAct::OfferTp)),
+            (key("T"), tr!("tui-action-request"), Target::Act(PersonAct::RequestTp)),
         ]
     };
-    draw_key_actions(frame, inset_horizontal(act_body, 1), mouse, focused, actions);
+    draw_buttons(frame, inset_horizontal(act_body, 1), mouse, focused, &buttons);
 }
 
-fn draw_key_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: bool, actions: &[(&str, &str, KeyCode)]) {
-    if actions.is_empty() || area.height == 0 || area.width == 0 {
+fn draw_buttons(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: bool, buttons: &[(Option<&str>, &str, Target)]) {
+    if buttons.is_empty() || area.height == 0 || area.width == 0 {
         return;
     }
     let mut x = area.x;
     let mut y = area.y;
     let label_fg = if active { INK } else { MUTED };
-    for (key_hint, label, code) in actions {
-        let key_text = format!(" {key_hint} ");
-        let label_text = format!(" {label}");
-        let w = (Span::raw(&key_text).width() + Span::raw(&label_text).width()) as u16;
+    for (hint, label, target) in buttons {
+        let spans = match hint {
+            Some(hint) => vec![
+                Span::styled(
+                    format!(" {hint} "),
+                    Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {label}"), Style::new().fg(label_fg)),
+            ],
+            None => vec![Span::styled(format!(" {label} "), Style::new().fg(label_fg).bg(RAISED))],
+        };
+        let w = Line::from(spans.clone()).width() as u16;
         if x > area.x && x.saturating_add(w) > area.right() {
             y = y.saturating_add(1);
             x = area.x;
@@ -1164,14 +1308,8 @@ fn draw_key_actions(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active:
             break;
         }
         let rect = Rect::new(x, y, w.min(avail), 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(key_text, Style::new().fg(VIOLET_LIGHT).bg(RAISED).add_modifier(Modifier::BOLD)),
-                Span::styled(label_text, Style::new().fg(label_fg)),
-            ])),
-            rect,
-        );
-        mouse.add(rect, Target::Key(*code));
+        frame.render_widget(Paragraph::new(Line::from(spans)), rect);
+        mouse.add(rect, *target);
         x = x.saturating_add(w).saturating_add(2);
     }
 }
@@ -1957,7 +2095,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
     let hint = match &prompt.kind {
         Kind::Menu { .. } => tr!("tui-menu-hint"),
         Kind::TextBox { .. } => tr!("tui-textbox-hint"),
-        Kind::Url { .. } => tr!("tui-url-hint"),
+        Kind::Url { .. } => tr!("tui-url-actions-hint"),
         _ => tr!("tui-prompt-hint"),
     };
     let title = format!("{} ({}/{})", prompt.title, index + 1, app.dialogs.len());
@@ -1969,6 +2107,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
     let controls_height = match &prompt.kind {
         Kind::Menu { buttons, .. } => buttons.len().div_ceil(3) as u16,
         Kind::TextBox { .. } => 2,
+        Kind::Url { .. } => 2,
         _ => 1,
     };
     let height = (body_height as u16).saturating_add(controls_height).saturating_add(5);
@@ -2024,6 +2163,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
             mouse,
             &[
                 ("y", tr!("tui-url-open"), KeyCode::Char('y'), true),
+                ("c", tr!("tui-url-copy"), KeyCode::Char('c'), false),
                 ("n", tr!("tui-no"), KeyCode::Char('n'), false),
             ],
         ),
@@ -2076,6 +2216,7 @@ fn draw_palette(frame: &mut Frame, query: &str, selected: usize, matches: &[crat
                     Span::styled("▎", Style::new().fg(VIOLET).bg(RAISED)),
                     Span::styled(format!(" {:<10}", e.kind), Style::new().fg(VIOLET_PALE).bg(RAISED)),
                     Span::styled(e.label.clone(), Style::new().fg(INK).bg(RAISED).add_modifier(Modifier::BOLD)),
+                    Span::styled(palette_hint(&e.hint), Style::new().fg(MUTED).bg(RAISED)),
                 ])
                 .style(Style::new().bg(RAISED))
             } else {
@@ -2083,11 +2224,16 @@ fn draw_palette(frame: &mut Frame, query: &str, selected: usize, matches: &[crat
                     Span::styled(" ", Style::new().bg(PANEL)),
                     Span::styled(format!(" {:<10}", e.kind), Style::new().fg(MUTED_DIM).bg(PANEL)),
                     Span::styled(e.label.clone(), Style::new().fg(INK).bg(PANEL)),
+                    Span::styled(palette_hint(&e.hint), Style::new().fg(MUTED_DIM).bg(PANEL)),
                 ])
             }
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)), list);
+}
+
+fn palette_hint(hint: &str) -> String {
+    if hint.is_empty() { String::new() } else { format!("  {hint}") }
 }
 
 fn draw_text_overlay(frame: &mut Frame, title: &str, lines: Vec<Line>, scroll: usize, hint: &str, mouse: &mut MouseMap) {
@@ -2140,7 +2286,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('w')),
+            Target::Act(PersonAct::Walk),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2149,7 +2295,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Esc),
+            Target::Cmd(Cmd::Stop),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2358,8 +2504,22 @@ mod tests {
             .dialogs
             .push("Link".into(), format!("Visit\n{url}"), Kind::Url { url: url.into() });
         app.overlay = Overlay::Dialog { id, text: String::new() };
+        render_mouse(&app, &mut mouse, 40, 24);
+        assert!(mouse.targets.iter().any(|(_, target)| *target == Target::Key(KeyCode::Char('c'))));
+        assert!(mouse.targets.iter().any(|(_, target)| *target == Target::Key(KeyCode::Char('n'))));
         render_mouse(&app, &mut mouse, 80, 24);
         assert!(app.open_urls.is_empty());
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Key(KeyCode::Char('c')),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.copy_urls, [url]);
+        assert!(app.open_urls.is_empty());
+        assert!(matches!(app.overlay, Overlay::Dialog { id: current, .. } if current == id));
+        render_mouse(&app, &mut mouse, 80, 24);
         mouse_event(
             &mut mouse,
             &mut app,
@@ -2425,7 +2585,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('p')),
+            Target::Act(PersonAct::Inspect),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2563,22 +2723,13 @@ mod tests {
             assert!(text.contains("Stand B") && text.contains(tr!("tui-ao-cycle-entry")), "{text}");
             let mut mouse = MouseMap::default();
             render_mouse(&app, &mut mouse, width, height);
-            for key in ['A', 'S', 'C', 'N', 'n'] {
-                assert!(
-                    mouse.targets.iter().any(|(_, target)| *target == Target::Key(KeyCode::Char(key))),
-                    "{key}: {text}"
-                );
+            for arg in ["", "sits", "cycle", "prev", "next"] {
+                assert!(mouse.targets.iter().any(|(_, target)| *target == Target::Ao(arg)), "{arg}: {text}");
             }
         }
         let mut mouse = MouseMap::default();
         render_mouse(&app, &mut mouse, 120, 40);
-        mouse_event(
-            &mut mouse,
-            &mut app,
-            Target::Key(KeyCode::Char('A')),
-            MouseEventKind::Down(MouseButton::Left),
-            now,
-        );
+        mouse_event(&mut mouse, &mut app, Target::Ao(""), MouseEventKind::Down(MouseButton::Left), now);
         assert!(!app.ao.enabled);
         assert!(
             screen(120, 40, &app)
@@ -2590,7 +2741,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('S')),
+            Target::Ao("sits"),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2598,7 +2749,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('C')),
+            Target::Ao("cycle"),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2606,7 +2757,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('C')),
+            Target::Ao("cycle"),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );
@@ -2621,7 +2772,13 @@ mod tests {
         app.offline = true;
         app.on_paste(&"word ".repeat(300), now);
         let small = screen(80, 24, &app);
-        assert!(small.contains(tr!("tui-insert")), "{small}");
+        assert!(!small.contains(tr!("tui-insert")), "the modeless keymap shows no mode: {small}");
+        let vim = crate::config::Config {
+            keys: Keymap::Vim,
+            ..Default::default()
+        };
+        let vim_app = crate::app::App::new(&login, vim, false, now);
+        assert!(screen(80, 24, &vim_app).contains(tr!("tui-insert")));
         assert!(!small.contains("1500B") && !small.contains("parts"), "{small}");
         let large = screen(120, 40, &app);
         assert!(large.contains(tr!("tui-buffer-local")), "{large}");
@@ -2681,7 +2838,7 @@ mod tests {
         mouse_event(
             &mut mouse,
             &mut app,
-            Target::Key(KeyCode::Char('$')),
+            Target::Act(PersonAct::Pay),
             MouseEventKind::Down(MouseButton::Left),
             now,
         );

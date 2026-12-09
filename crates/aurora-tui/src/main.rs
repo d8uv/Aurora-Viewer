@@ -10,6 +10,7 @@ use aurora_tui::{
 };
 use crossbeam_channel::{Sender, after, never, select, unbounded};
 use crossterm::{
+    clipboard::CopyToClipboard,
     event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind},
     execute,
 };
@@ -149,6 +150,15 @@ fn flush(app: &mut App, net: Option<&NetClient>, url_results: &Sender<(String, S
             app.url_open_failed(&url, &error.to_string());
         }
     }
+    for url in std::mem::take(&mut app.copy_urls) {
+        if let Err(error) = copy_url(&mut io::stdout(), &url) {
+            app.url_copy_failed(&error.to_string());
+        }
+    }
+}
+
+fn copy_url(out: &mut impl Write, url: &str) -> io::Result<()> {
+    execute!(out, CopyToClipboard::to_clipboard_from(url))
 }
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Option<&NetClient>) -> io::Result<()> {
@@ -241,4 +251,34 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
         flush(app, net, &url_tx);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn tui_copy_url_sends_encoded_text_to_terminal_clipboard() {
+        let mut output = Vec::new();
+        copy_url(&mut output, "https://example.invalid/").expect("write clipboard sequence");
+        assert_eq!(output, b"\x1b]52;c;aHR0cHM6Ly9leGFtcGxlLmludmFsaWQv\x1b\\");
+
+        output.clear();
+        copy_url(&mut output, "a\n\x1b").expect("write clipboard sequence");
+        assert_eq!(output, b"\x1b]52;c;YQob\x1b\\");
+    }
+
+    #[test]
+    fn tui_copy_url_propagates_write_errors() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("write failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(copy_url(&mut Broken, "https://example.invalid/").is_err());
+    }
 }

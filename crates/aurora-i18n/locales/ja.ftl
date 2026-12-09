@@ -49,30 +49,21 @@ tui-help =
     アカウントを指定しない場合、プロファイルをロックする前に入力を求めます。
     共通設定：~/.config/aurora-tui/config.toml と macros.toml
     アカウントごとの config.toml が共通設定を上書きし、コマンドラインの指定が優先されます。
-tui-keys =
-    入力モード
-      Enter 送信    Esc ノーマル    Up/Down 履歴    PageUp/PageDown スクロール
-      /w ささやく  /s 叫ぶ  /me または : エモート  /N チャンネル  // 前回のチャンネル
-      /tp SLurl  /home  /walk 名前  /stop  /sit 名前  /stand  /groundsit  /im 名前
-      ＩＭ内で /tprequest と /tpoffer  /pay [名前] [金額]  /balance
-      /group 名前  /outfit 名前  /afk  /close  /quit  /help
-      Ctrl+Space パレット（アウトフィット、ランドマーク、ノートカード、ＡＯ、会話）
-    ノーマルモード
-      i または Enter 入力    1-9 会話    [ ] 前／次    Tab 未読
-      j/k g/G PageUp/PageDown スクロール    / 検索    c 会話を閉じる
-      r レーダー    p プロフィール    f フレンド    a 移動：座る、テレポート、ＡＯ
-      s サイドバーの表示／非表示
-      サイドバー内：j/k g/G 選択、h/l タブ、Enter 行を実行、
-      m ＩＭ、$ Ｌ＄を支払う、w 歩いて移動（２０ｍ）、t テレポートを送る、T テレポートを依頼
-      n/N 次／前のアニメーション    A ＡＯのオン／オフ    S ＡＯの座りのオン／オフ
-      C 自動切替のオン／オフ（モードと操作は「移動」に表示）
-      o アウトフィット    d ダイアログ    x 立ち上がる    z 離席    ? ヘルプ
+tui-help-keys =
+    入力するとチャットになります。/ で始まる行はコマンドです。入力中に開くメニューに一覧が出ます。
+    Enter 送信    Up/Down 送信履歴    PageUp/PageDown スクロール    Tab 名前やコマンドを補完
+    /w ささやく  /s 叫ぶ  /me または : エモート  /3 テキスト でチャンネル3  // 前回のチャンネル
+    Ctrl+Space または F2 パレット    F1 このヘルプ    F3 サイドバー    Esc 戻る
+    Alt+1-9 会話の番号    Alt+a 次の未読    F5/F6 前／次の会話
+    サイドバー：Up/Down 選択、Left/Right タブ、Enter 実行（人はメニューが開きます）、Esc 入力に戻る
     Ctrl+C を２回：ログアウトして終了
-    マウス
-      会話やタブをクリックして切替、行をクリックして選択、ダブルクリックして開く
-      ホイールでスクロール、入力欄をクリックして編集、送信ボタンで送信
-      入力欄の上の会話名をクリックすると会話を選べます
-tui-help-title = キー
+    マウス：会話、タブ、行、ボタンをクリック、ホイールでスクロール、送信ボタンまたは Enter で送信
+tui-help-keys-vim =
+    Vim キー（keys = "vim"）：Esc で入力からノーマルへ、i または Enter で入力に戻ります。
+    ノーマル：1-9 会話  [ ] 前／次  Tab 未読  j/k g/G スクロール  / 検索  c 閉じる
+      r レーダー  f フレンド  a 移動  p プロフィール  s サイドバー  o アウトフィット  d ダイアログ  x 立ち上がる  z 離席  ? ヘルプ
+      n/N アニメーション  A ＡＯ  S ＡＯの座り  C 切替    サイドバー内：j/k g/G h/l Enter m $ w t T
+tui-help-title = キーとコマンド
 tui-close-hint = Esc で閉じる
 tui-quit-confirm = もう一度 Ctrl+C を押すとログアウトして終了します。
 tui-logging-out = ログアウトしています…
@@ -115,7 +106,9 @@ tui-map-destination = { $object }が目的地を示しています：{ $slurl }
 tui-region-restart = リージョンは{ $seconds }秒後に再起動します。
 tui-dialog-from = { $object }（所有者：{ $owner }）
 tui-url-open = リンクを開く
-tui-url-hint = y でリンクを開く、n で断る、x で無視、Esc で後回し
+tui-url-actions-hint = y で開く、c でコピー、n で断る、x で無視、Esc で後回し
+tui-url-copy = リンクをコピー
+tui-url-copy-failed = リンクを端末のクリップボードに送れませんでした：{ $reason }
 tui-url-invalid = 制御文字のないHTTPとHTTPSのリンクのみ開けます。
 tui-url-open-failed = { $url }を開けませんでした：{ $reason }
 tui-question = スクリプトが次の許可を求めています：{ $permissions }
@@ -190,6 +183,65 @@ tui-tprequest-offline = { $name }さんはオフラインです。テレポー�
 tui-tprequest-sent = { $name }さんにテレポートを依頼しました。
 tui-usage-tprequest = 使い方：ＩＭで /tprequest メッセージ
 tui-usage-tpoffer = 使い方：ＩＭで /tpoffer メッセージ
+tui-help-commands = コマンド
+tui-help-hint = Up/Down でスクロール、Esc で閉じる
+tui-composer-hint = 入力してチャット · / でコマンド · F1 ヘルプ
+tui-command-menu-hint = Tab 補完 · Up/Down 選択 · Esc 非表示
+tui-actions-hint = 文字キー、または Up/Down と Enter · Esc で閉じる
+tui-dialog-pending = ダイアログが{ $count }件待っています。/dialogs で開きます。
+tui-unknown-command = 不明なコマンド：/{ $word }。/help でコマンド一覧、/say でそのままテキストとして送信します。
+tui-unknown-command-suggest = 不明なコマンド：/{ $word }。/{ $suggestion } のことですか？（/say でそのままテキストとして送信します。）
+tui-usage-say = 使い方：/say テキスト — 先頭がスラッシュでもそのまま送信
+tui-usage-who = 使い方：/who 近くの人またはフレンドの名前の一部、または UUID
+tui-usage-ao = 使い方：/ao [on|off|sits|cycle|next|prev|set 名前]（sits と cycle は on か off を取ります）
+tui-ao-no-set = { $name } に一致するＡＯセットはありません。
+tui-no-dialogs = 待っているダイアログはありません。
+tui-kind-person = 人
+tui-kind-command = コマンド
+tui-action-teleport = テレポート
+tui-cmd-help = これらのキーとコマンドを表示、またはコマンドを説明
+tui-cmd-help-args = [コマンド]
+tui-cmd-im = 近くの人やフレンドとＩＭを開く
+tui-cmd-im-args = <名前>
+tui-cmd-pay = 相手にＬ＄を支払う（ＩＭ内では会話相手）
+tui-cmd-pay-args = [名前] [金額]
+tui-cmd-tp = 場所へテレポート
+tui-cmd-tp-args = <リージョン/x/y/z または SLurl>
+tui-cmd-home = ホームへテレポート
+tui-cmd-sit = 最寄りの座席、または名前で選んだ座席に座る
+tui-cmd-sit-args = [座席名]
+tui-cmd-stand = 立ち上がる
+tui-cmd-groundsit = 地面に座る
+tui-cmd-walk = 近くの人へ歩いて移動（Esc または /stop で中止）
+tui-cmd-walk-args = <名前>
+tui-cmd-stop = 歩行を止める
+tui-cmd-tpoffer = 自分へのテレポートを送る：相手のＩＭ内で、または先に UUID を指定
+tui-cmd-tpoffer-args = [uuid] [メッセージ]
+tui-cmd-tprequest = 相手に自分をテレポートしてもらうよう依頼（相手のＩＭ内で）
+tui-cmd-tprequest-args = [メッセージ]
+tui-cmd-who = 名前、場所、頭上テキストなどを表示
+tui-cmd-who-args = [名前]
+tui-cmd-group = グループチャットを開く
+tui-cmd-group-args = <グループ名>
+tui-cmd-outfit = 保存したアウトフィットを着る、または一覧から選ぶ
+tui-cmd-outfit-args = [名前]
+tui-cmd-ao = ＡＯ（アニメーションオーバーライダー）：on、off、sits、cycle、next、prev、set
+tui-cmd-ao-args = [on|off|sits|cycle|next|prev|set 名前]
+tui-cmd-afk = 離席のオン／オフ
+tui-cmd-balance = Ｌ＄の残高を表示
+tui-cmd-radar = 近くにいる人を表示
+tui-cmd-friends = フレンドを表示
+tui-cmd-go = 座席、移動先の人、ＡＯセットを表示
+tui-cmd-dialogs = 待っているスクリプトのダイアログとオファーを開く
+tui-cmd-find = テキストを含む行だけを表示（テキストなしで解除）
+tui-cmd-find-args = [テキスト]
+tui-cmd-sidebar = サイドバーの表示／非表示
+tui-cmd-sidebar-args = [on|off]
+tui-cmd-palette = パレットを開く：アウトフィット、場所、人、会話、コマンド
+tui-cmd-say = スラッシュで始まっていても、テキストをそのまま送信
+tui-cmd-say-args = <テキスト>
+tui-cmd-close = この会話を閉じる
+tui-cmd-quit = ログアウトして終了
 tui-teleport-avatar = { $name }さんの目の前にテレポートしています…
 tui-teleport-avatar-unknown = { $name }さんの位置はまだわかりません。
 tui-dir-n = 北

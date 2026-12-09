@@ -21,8 +21,9 @@
 //! (ANIM_AGENT_AWAY and AGENT_CONTROL_AWAY).
 
 use crate::ao::Ao;
+use crate::commands::{self, Cmd, Needs};
 use crate::composer;
-use crate::config::Config;
+use crate::config::{Config, Keymap};
 use crate::dialogs::{self, Answer, Kind, Queue, TEXTBOX_MAGIC, im};
 use crate::friends::Friends;
 use crate::inventory::{self, Inventory};
@@ -72,6 +73,8 @@ const BALANCE_DELTA_TTL: Duration = Duration::from_secs(6);
 /// Transaction ids remembered (process_money_balance_reply's MAX_LOOKBACK).
 const MAX_RECENT_TRANSACTIONS: usize = 30;
 
+/// The vim keymap's modes. The default keymap never leaves `Insert`: the
+/// composer always takes typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Insert,
@@ -131,13 +134,88 @@ pub enum Action {
     Group(Uuid),
     Notecard(Uuid),
     Buffer(usize),
+    Command(Cmd),
+    Person(Uuid),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub kind: &'static str,
     pub label: String,
+    /// What it does, searched like the label and shown after it.
+    pub hint: String,
     pub action: Action,
+}
+
+/// What can be done to a person, from a sidebar row, the palette or Inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonAct {
+    Inspect,
+    Im,
+    Pay,
+    Walk,
+    TeleportTo,
+    OfferTp,
+    RequestTp,
+}
+
+impl PersonAct {
+    /// The key that picks it inside the open menu and Inspect.
+    pub fn key(self) -> char {
+        match self {
+            Self::Inspect => 'i',
+            Self::Im => 'm',
+            Self::Pay => 'p',
+            Self::Walk => 'w',
+            Self::TeleportTo => 'g',
+            Self::OfferTp => 't',
+            Self::RequestTp => 'r',
+        }
+    }
+
+    /// `$` and `T` are the older Pay and Request TP keys of the sidebar.
+    pub fn from_key(c: char) -> Option<Self> {
+        [
+            Self::Inspect,
+            Self::Im,
+            Self::Pay,
+            Self::Walk,
+            Self::TeleportTo,
+            Self::OfferTp,
+            Self::RequestTp,
+        ]
+        .into_iter()
+        .find(|a| a.key() == c)
+        .or(match c {
+            '$' => Some(Self::Pay),
+            'T' => Some(Self::RequestTp),
+            _ => None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inspect => tr!("tui-tab-inspect"),
+            Self::Im => tr!("tui-action-im"),
+            Self::Pay => tr!("tui-action-pay"),
+            Self::Walk => tr!("tui-action-walk"),
+            Self::TeleportTo => tr!("tui-action-teleport"),
+            Self::OfferTp => tr!("tui-action-offer"),
+            Self::RequestTp => tr!("tui-action-request"),
+        }
+    }
+}
+
+/// The live `/command` menu above the composer: which row is chosen, and
+/// whether Esc put it away for the line as it stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandMenu {
+    /// The word being typed, to put the choice back on the first row when it changes.
+    prefix: String,
+    /// The line Esc put the menu away for.
+    text: String,
+    pub selected: usize,
+    dismissed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,17 +245,57 @@ pub struct PayOverlay {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     None,
-    Dialog { id: u64, text: String },
-    Palette { query: String, selected: usize, filter: Filter },
-    Notecard { title: String, text: String, scroll: usize },
-    Inspect { scroll: usize },
+    Dialog {
+        id: u64,
+        text: String,
+    },
+    Palette {
+        query: String,
+        selected: usize,
+        filter: Filter,
+    },
+    Notecard {
+        title: String,
+        text: String,
+        scroll: usize,
+    },
+    Inspect {
+        scroll: usize,
+    },
     Pay(PayOverlay),
-    Help,
+    /// What can be done to `target`; the first item is what Enter does.
+    Actions {
+        target: Uuid,
+        items: Vec<PersonAct>,
+        selected: usize,
+    },
+    Help {
+        scroll: usize,
+    },
 }
 
 /// Format an L$ amount as `L$ 1,250` using the active locale's currency and grouping.
 pub fn format_lindens(amount: i32) -> String {
     format!("{} {}", aurora_i18n::currency(), aurora_i18n::integer(i64::from(amount.max(0))))
+}
+
+/// The command name of a line that starts with `/` (`rest` is what follows
+/// it), or `None` when the line is chat: a channel (`/3`), `//`, `/w`, `/s`
+/// and `/me`, or a slash that is not followed by a name.
+pub fn command_word(rest: &str) -> Option<&str> {
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    let word = &rest[..end];
+    if !word.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if matches!(word.to_ascii_lowercase().as_str(), "w" | "s" | "me") {
+        return None;
+    }
+    // `/home!` or `/me'` is somebody talking, not a command.
+    if rest[end..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    Some(word)
 }
 
 /// Positive integer amount typed in the Pay modal (LLFloaterPay::onKeystroke).
@@ -329,6 +447,9 @@ pub struct App {
     history: Vec<String>,
     history_pos: Option<usize>,
     draft: String,
+    pub menu: CommandMenu,
+    /// The system lines a command is writing right now, to repeat in the chat in front.
+    echo: Option<Vec<String>>,
     pub pick: Option<Row>,
     pub inspect: Option<Uuid>,
     pub friends: Friends,
@@ -336,6 +457,7 @@ pub struct App {
     pub last_channel: i32,
     pub out: Vec<NetCommand>,
     pub open_urls: Vec<String>,
+    pub copy_urls: Vec<String>,
     paced: VecDeque<(Instant, NetCommand)>,
     pub bell: bool,
     pub dirty: bool,
@@ -398,6 +520,8 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             draft: String::new(),
+            menu: CommandMenu::default(),
+            echo: None,
             pick: None,
             inspect: None,
             friends: Friends::from_login(&login.raw),
@@ -405,6 +529,7 @@ impl App {
             last_channel: 0,
             out: Vec::new(),
             open_urls: Vec::new(),
+            copy_urls: Vec::new(),
             paced: VecDeque::new(),
             bell: false,
             dirty: true,
@@ -454,12 +579,39 @@ impl App {
     }
 
     fn system(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(echo) = &mut self.echo {
+            echo.push(text.clone());
+        }
         self.world.system(text, self.current);
         self.dirty = true;
     }
 
+    /// Runs something the user just asked for. What it says in the System
+    /// buffer is repeated in the chat they are looking at, as an IRC client
+    /// answers in the active window: a refused command is never silent.
+    fn answering(&mut self, run: impl FnOnce(&mut Self)) {
+        if self.echo.is_some() {
+            return run(self);
+        }
+        self.echo = Some(Vec::new());
+        run(self);
+        let replies = self.echo.take().unwrap_or_default();
+        let front = self.current;
+        if self.world.buffers[front].kind == BufferKind::System {
+            return;
+        }
+        for text in replies {
+            self.push_line(front, Self::line(String::new(), text, LineKind::System, false));
+        }
+    }
+
     pub fn url_open_failed(&mut self, url: &str, reason: &str) {
         self.system(tr!("tui-url-open-failed", url = url, reason = reason));
+    }
+
+    pub fn url_copy_failed(&mut self, reason: &str) {
+        self.answering(|app| app.system(tr!("tui-url-copy-failed", reason = reason)));
     }
 
     fn push_line(&mut self, buffer: usize, line: Line) {
@@ -601,13 +753,15 @@ impl App {
         if filter == Filter::Buffers {
             return self.buffer_entries();
         }
+        let entry = |kind, label: String, action| Entry {
+            kind,
+            label,
+            hint: String::new(),
+            action,
+        };
         let mut out: Vec<Entry> = outfit::saved_outfits(&self.inv)
             .into_iter()
-            .map(|(id, name)| Entry {
-                kind: tr!("tui-kind-outfit"),
-                label: name,
-                action: Action::Outfit(id),
-            })
+            .map(|(id, name)| entry(tr!("tui-kind-outfit"), name, Action::Outfit(id)))
             .collect();
         if filter == Filter::Outfits {
             return out;
@@ -624,42 +778,40 @@ impl App {
                     continue;
                 }
                 out.push(if wanted == inventory::AT_LANDMARK {
-                    Entry {
-                        kind: tr!("tui-kind-landmark"),
-                        label: item.name.clone(),
-                        action: Action::Landmark(item.asset_id),
-                    }
+                    entry(tr!("tui-kind-landmark"), item.name.clone(), Action::Landmark(item.asset_id))
                 } else {
-                    Entry {
-                        kind: tr!("tui-kind-notecard"),
-                        label: item.name.clone(),
-                        action: Action::Notecard(item.id),
-                    }
+                    entry(tr!("tui-kind-notecard"), item.name.clone(), Action::Notecard(item.id))
                 });
             }
         }
-        out.push(Entry {
-            kind: tr!("tui-kind-teleport"),
-            label: tr!("tui-home").to_owned(),
-            action: Action::Home,
-        });
+        out.push(entry(tr!("tui-kind-teleport"), tr!("tui-home").to_owned(), Action::Home));
         for (i, set) in self.ao.sets.iter().enumerate() {
-            out.push(Entry {
-                kind: tr!("tui-kind-ao"),
-                label: set.name.clone(),
-                action: Action::AoSet(i),
-            });
+            out.push(entry(tr!("tui-kind-ao"), set.name.clone(), Action::AoSet(i)));
         }
         let mut groups: Vec<_> = self.groups.iter().collect();
         groups.sort_by(|a, b| a.1.cmp(b.1));
         for (id, name) in groups {
-            out.push(Entry {
-                kind: tr!("tui-kind-group"),
-                label: name.clone(),
-                action: Action::Group(*id),
-            });
+            out.push(entry(tr!("tui-kind-group"), name.clone(), Action::Group(*id)));
         }
         out.extend(self.buffer_entries());
+        let mut seen = HashSet::new();
+        let people: Vec<Uuid> = self
+            .world
+            .radar()
+            .into_iter()
+            .map(|n| n.id)
+            .chain(self.friends.ids())
+            .filter(|id| *id != self.agent() && seen.insert(*id))
+            .collect();
+        for id in people {
+            out.push(entry(tr!("tui-kind-person"), self.world.list_name(id), Action::Person(id)));
+        }
+        out.extend(commands::SPECS.iter().filter(|s| s.cmd != Cmd::Palette).map(|s| Entry {
+            kind: tr!("tui-kind-command"),
+            label: s.typed(),
+            hint: s.help().to_owned(),
+            action: Action::Command(s.cmd),
+        }));
         out
     }
 
@@ -671,16 +823,26 @@ impl App {
             .map(|(i, b)| Entry {
                 kind: tr!("tui-kind-buffer"),
                 label: b.title.clone(),
+                hint: String::new(),
                 action: Action::Buffer(i),
             })
             .collect()
     }
 
     pub fn palette_matches(&self, query: &str, filter: Filter) -> Vec<Entry> {
+        // A command is found by its name, not by the letters of its usage.
+        let name_of = |e: &Entry| match e.action {
+            Action::Command(_) => e.label.split(' ').next().unwrap_or_default().to_owned(),
+            _ => e.label.clone(),
+        };
         let mut scored: Vec<(usize, Entry)> = self
             .entries(filter)
             .into_iter()
-            .filter_map(|e| fuzzy(query, &e.label).map(|s| (s, e)))
+            .filter_map(|e| {
+                fuzzy(query, &name_of(&e))
+                    .or_else(|| fuzzy(query, &e.hint).map(|s| s + 100))
+                    .map(|s| (s, e))
+            })
             .collect();
         scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
         scored.into_iter().map(|(_, e)| e).collect()
@@ -702,9 +864,7 @@ impl App {
                     self.system(tr!("tui-rlva-blocked"));
                 }
             }
-            Action::Home => {
-                self.command("home", "", now);
-            }
+            Action::Home => self.run_command(Cmd::Home, "", now),
             Action::AoSet(i) => {
                 let changes = self.ao.select(now, i);
                 self.animate(changes);
@@ -717,6 +877,11 @@ impl App {
                 }
             }
             Action::Buffer(i) => self.switch(i),
+            Action::Person(id) => self.open_actions(id, None),
+            Action::Command(cmd) => match commands::spec(cmd).needs {
+                Needs::Nothing => self.run_command(cmd, "", now),
+                Needs::Input => self.compose(&format!("/{} ", commands::spec(cmd).name)),
+            },
         }
     }
 
@@ -1578,6 +1743,7 @@ impl App {
         self.cursor = 0;
         self.history_pos = None;
         self.stop_typing();
+        self.refresh_menu();
         if text.trim().is_empty() {
             return;
         }
@@ -1589,34 +1755,97 @@ impl App {
         }
         self.scroll = 0;
         let text = self.expand_macro(&text);
-        if let Some(rest) = text.strip_prefix('/') {
-            let (word, args) = rest.split_once(' ').unwrap_or((rest, ""));
-            if self.command(word, args.trim(), now) {
+        self.answering(|app| {
+            if let Some(rest) = text.strip_prefix('/')
+                && let Some(word) = command_word(rest)
+            {
+                let args = rest[word.len()..].trim();
+                match commands::find(word) {
+                    Some(spec) => app.run_command(spec.cmd, args, now),
+                    // A mistyped command is never spoken aloud or sent as an IM.
+                    None => app.unknown_command(word),
+                }
                 return;
             }
-        }
+            app.send_text(&text, now);
+        });
+    }
+
+    /// A line that is not a command goes out in the chat in front.
+    fn send_text(&mut self, text: &str, now: Instant) {
         match self.world.buffers[self.current].kind {
-            BufferKind::Local | BufferKind::System => self.send_local(&text, now),
+            BufferKind::Local | BufferKind::System => self.send_local(text, now),
             BufferKind::Im(to) => {
-                let text = text.strip_prefix(':').map_or(text.clone(), |r| format!("/me {}", r.trim_start()));
+                let text = text
+                    .strip_prefix(':')
+                    .map_or(text.to_owned(), |r| format!("/me {}", r.trim_start()));
                 self.send_im(to, &text, now);
             }
             BufferKind::Session(s) => {
-                let text = text.strip_prefix(':').map_or(text.clone(), |r| format!("/me {}", r.trim_start()));
+                let text = text
+                    .strip_prefix(':')
+                    .map_or(text.to_owned(), |r| format!("/me {}", r.trim_start()));
                 self.send_session(s, &text, now);
             }
         }
     }
 
-    /// The named slash commands; false lets the text go out as chat.
-    fn command(&mut self, word: &str, args: &str, now: Instant) -> bool {
-        match word {
-            "walk" => match self.find_person(args) {
+    /// `/say text`: exactly `text`, even when it starts with a slash.
+    fn say(&mut self, text: &str, now: Instant) {
+        if text.trim().is_empty() {
+            return self.system(tr!("tui-usage-say"));
+        }
+        match self.world.buffers[self.current].kind {
+            BufferKind::Local | BufferKind::System => match self.rlva.route_local(text, false) {
+                None => self.system(tr!("tui-rlva-blocked")),
+                Some((channels, body)) if channels != [0] => {
+                    for ch in channels {
+                        self.chat(ch, ChatType::Normal, composer::parts(&body), now);
+                    }
+                }
+                Some((_, body)) => self.chat(0, ChatType::Normal, composer::parts(&body), now),
+            },
+            BufferKind::Im(to) => self.send_im(to, text, now),
+            BufferKind::Session(s) => self.send_session(s, text, now),
+        }
+    }
+
+    fn unknown_command(&mut self, word: &str) {
+        let message = match commands::did_you_mean(word) {
+            Some(suggestion) => tr!("tui-unknown-command-suggest", word = word, suggestion = suggestion),
+            None => tr!("tui-unknown-command", word = word),
+        };
+        self.system(message);
+        self.dirty = true;
+    }
+
+    /// Puts `text` in the composer, ready to be finished and sent.
+    pub fn compose(&mut self, text: &str) {
+        self.input = text.to_owned();
+        self.cursor = self.input.len();
+        self.history_pos = None;
+        self.focus = Focus::Chat;
+        if self.config.keys == Keymap::Vim {
+            self.mode = Mode::Insert;
+        }
+        self.refresh_menu();
+        self.dirty = true;
+    }
+
+    /// The one place a typed `/command`, a palette entry or a button runs.
+    pub fn run_command(&mut self, cmd: Cmd, args: &str, now: Instant) {
+        self.answering(|app| app.command_now(cmd, args, now));
+    }
+
+    fn command_now(&mut self, cmd: Cmd, args: &str, now: Instant) {
+        let args = args.trim();
+        match cmd {
+            Cmd::Walk => match self.find_person(args) {
                 Some(id) => self.walk_to(id, now),
                 None => self.system(tr!("tui-usage-walk")),
             },
-            "stop" => self.stop_walk(tr!("tui-walk-cancelled")),
-            "tp" | "teleport" => {
+            Cmd::Stop => self.stop_walk(tr!("tui-walk-cancelled")),
+            Cmd::Tp => {
                 self.stop_walk(tr!("tui-walk-cancelled"));
                 if !self.rlva.can_teleport() {
                     self.system(tr!("tui-rlva-blocked"));
@@ -1634,14 +1863,14 @@ impl App {
                     self.system(tr!("tui-usage-tp"));
                 }
             }
-            "home" => {
+            Cmd::Home => {
                 if self.rlva.can_teleport() {
                     self.out.push(NetCommand::TeleportHome);
                 } else {
                     self.system(tr!("tui-rlva-blocked"));
                 }
             }
-            "sit" => {
+            Cmd::Sit => {
                 let targets = self.world.sit_targets(self.config.far);
                 let pick = if args.is_empty() {
                     targets.first().map(|t| t.id)
@@ -1654,22 +1883,33 @@ impl App {
                     None => self.system(tr!("tui-no-sit-target")),
                 }
             }
-            "stand" => self.stand(),
-            "groundsit" => {
+            Cmd::Stand => self.stand(),
+            Cmd::GroundSit => {
                 if self.rlva.can_sit() {
                     self.out.push(NetCommand::OneShotControl(control::SIT_ON_GROUND));
                 } else {
                     self.system(tr!("tui-rlva-blocked"));
                 }
             }
-            "im" => match self.find_person(args) {
+            Cmd::Im => match self.find_person(args) {
                 Some(id) => {
                     let i = self.im_buffer(id);
                     self.switch(i);
                 }
                 None => self.system(tr!("tui-usage-im")),
             },
-            "group" => {
+            Cmd::Who => {
+                let id = if args.is_empty() {
+                    Some(self.im_target().or(self.inspect).unwrap_or(self.agent()))
+                } else {
+                    self.find_person(args)
+                };
+                match id {
+                    Some(id) => self.open_inspect(id),
+                    None => self.system(tr!("tui-usage-who")),
+                }
+            }
+            Cmd::Group => {
                 let q = args.to_lowercase();
                 let found = self
                     .groups
@@ -1681,7 +1921,7 @@ impl App {
                     None => self.system(tr!("tui-usage-group")),
                 }
             }
-            "outfit" => {
+            Cmd::Outfit => {
                 let q = args.to_lowercase();
                 let found = outfit::saved_outfits(&self.inv)
                     .into_iter()
@@ -1697,16 +1937,23 @@ impl App {
                     }
                 }
             }
-            "tprequest" | "tpreq" => match self.im_target() {
+            Cmd::TpRequest => match self.im_target() {
                 Some(to) => self.request_teleport(to, args),
                 None => self.system(tr!("tui-usage-tprequest")),
             },
-            "tpoffer" => match self.im_target() {
+            Cmd::TpOffer => match self.im_target() {
                 Some(to) => self.offer_teleport(to, args),
-                None => self.system(tr!("tui-usage-tpoffer")),
+                // Firestorm's `offertp <uuid>`.
+                None => match args.split_once(char::is_whitespace).map_or((args, ""), |(a, b)| (a, b)) {
+                    (first, message) if Uuid::parse_str(first).is_ok_and(|id| !id.is_nil()) => {
+                        let to = Uuid::parse_str(first).unwrap_or_default();
+                        self.offer_teleport(to, message);
+                    }
+                    _ => self.system(tr!("tui-usage-tpoffer")),
+                },
             },
-            "pay" => self.slash_pay(args),
-            "balance" => {
+            Cmd::Pay => self.slash_pay(args),
+            Cmd::Balance => {
                 if !self.offline {
                     self.out.push(NetCommand::RequestBalance);
                 }
@@ -1715,14 +1962,121 @@ impl App {
                     None => self.system(tr!("tui-balance-unknown")),
                 }
             }
-            "afk" => self.set_afk(!self.afk, false),
-            "quit" | "logout" => self.begin_quit(now),
-            "help" => self.overlay = Overlay::Help,
-            "close" => self.close_buffer(),
-            _ => return false,
+            Cmd::Afk => self.set_afk(!self.afk, false),
+            Cmd::Ao => self.ao_command(args, now),
+            Cmd::Radar => self.show_tab(Tab::Radar),
+            Cmd::Friends => self.show_tab(Tab::Friends),
+            Cmd::Go => self.show_tab(Tab::Go),
+            Cmd::Dialogs => {
+                if self.dialogs.is_empty() {
+                    self.system(tr!("tui-no-dialogs"));
+                } else {
+                    self.open_dialog(None);
+                }
+            }
+            Cmd::Find => {
+                self.search = (!args.is_empty()).then(|| args.to_owned());
+                self.searching = false;
+                self.scroll = 0;
+            }
+            Cmd::Sidebar => {
+                self.sidebar = match args.to_ascii_lowercase().as_str() {
+                    "on" | "show" => true,
+                    "off" | "hide" => false,
+                    _ => !self.sidebar,
+                };
+                if !self.sidebar {
+                    self.focus = Focus::Chat;
+                }
+            }
+            Cmd::Palette => {
+                self.overlay = Overlay::Palette {
+                    query: args.to_owned(),
+                    selected: 0,
+                    filter: Filter::All,
+                }
+            }
+            Cmd::Say => self.say(args, now),
+            Cmd::Help => match (args.is_empty(), commands::find(args.trim_start_matches('/'))) {
+                (true, _) => self.overlay = Overlay::Help { scroll: 0 },
+                (false, Some(spec)) => self.system(commands::describe(spec)),
+                (false, None) => self.unknown_command(args.trim_start_matches('/')),
+            },
+            Cmd::Close => self.close_buffer(),
+            Cmd::Quit => self.begin_quit(now),
         }
         self.dirty = true;
-        true
+    }
+
+    /// `/ao [on|off|sits|cycle|next|prev|set NAME]`, and the Go buttons.
+    pub fn ao_command(&mut self, args: &str, now: Instant) {
+        let mut words = args.split_whitespace();
+        let (verb, rest) = (words.next().unwrap_or("").to_ascii_lowercase(), words.collect::<Vec<_>>().join(" "));
+        // `Some(on)` sets the switch, `None` flips it.
+        let wanted = |rest: &str| match rest.to_ascii_lowercase().as_str() {
+            "on" => Some(Some(true)),
+            "off" => Some(Some(false)),
+            "" => Some(None),
+            _ => None,
+        };
+        let changes = match verb.as_str() {
+            "" | "toggle" => self.ao.toggle(now),
+            "on" if self.ao.enabled => return,
+            "off" if !self.ao.enabled => return,
+            "on" | "off" => self.ao.toggle(now),
+            "sits" | "sit" => match wanted(&rest) {
+                Some(Some(on)) if on == self.ao.sits => return,
+                Some(_) => self.ao.toggle_sits(now),
+                None => return self.system(tr!("tui-usage-ao")),
+            },
+            "cycle" => match wanted(&rest) {
+                Some(Some(on)) if self.ao.cycle().is_some_and(|c| c.cycle == on) => return,
+                Some(_) => self.ao.toggle_cycle(now),
+                None => return self.system(tr!("tui-usage-ao")),
+            },
+            "next" => self.ao.step(now, true),
+            "prev" | "previous" => self.ao.step(now, false),
+            "set" if !rest.is_empty() => {
+                let q = rest.to_lowercase();
+                match self.ao.sets.iter().position(|s| s.name.to_lowercase().contains(&q)) {
+                    Some(i) => self.ao.select(now, i),
+                    None => return self.system(tr!("tui-ao-no-set", name = rest)),
+                }
+            }
+            _ => return self.system(tr!("tui-usage-ao")),
+        };
+        self.animate(changes);
+    }
+
+    /// Whether typing goes to the composer right now (and so where the
+    /// cursor is drawn).
+    pub fn composer_has_focus(&self) -> bool {
+        match self.config.keys {
+            Keymap::Chat => self.focus == Focus::Chat,
+            Keymap::Vim => self.mode == Mode::Insert,
+        }
+    }
+
+    /// Shows a sidebar tab and moves the keyboard to it.
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.sidebar = true;
+        self.focus_sidebar();
+        self.tab = tab;
+        self.pick = None;
+    }
+
+    pub fn focus_sidebar(&mut self) {
+        self.focus = Focus::Sidebar;
+        if self.config.keys == Keymap::Vim {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    pub fn focus_composer(&mut self) {
+        self.focus = Focus::Chat;
+        if self.config.keys == Keymap::Vim {
+            self.mode = Mode::Insert;
+        }
     }
 
     /// Someone nearby or a friend, by part of any of their names, or a UUID.
@@ -2133,10 +2487,12 @@ impl App {
                 }
                 PayField::Message => {}
             },
-            Overlay::None if self.mode == Mode::Insert => {
+            Overlay::None if self.config.keys == Keymap::Chat || self.mode == Mode::Insert => {
                 let text = text.replace("\r\n", "\n");
+                self.focus_composer();
                 self.input.insert_str(self.cursor, &text);
                 self.cursor += text.len();
+                self.refresh_menu();
                 self.note_typing(now);
             }
             _ => {}
@@ -2178,45 +2534,24 @@ impl App {
             Overlay::Pay(_) => return self.pay_key(key, now),
             Overlay::Inspect { .. } => {
                 let id = self.inspect.unwrap_or(self.agent());
-                match key.code {
-                    KeyCode::Char('w') => {
-                        self.overlay = Overlay::None;
-                        self.walk_to(id, now);
-                        return true;
+                let act = match key.code {
+                    KeyCode::Char(c) if !ctrl => PersonAct::from_key(c).filter(|a| *a != PersonAct::Inspect),
+                    _ => None,
+                };
+                if let Some(act) = act {
+                    if act != PersonAct::Pay || id != self.agent() {
+                        self.person_act(id, act, now);
                     }
-                    KeyCode::Char('m') => {
-                        self.overlay = Overlay::None;
-                        self.open_im(id);
-                        return true;
-                    }
-                    KeyCode::Char('t') => {
-                        self.offer_teleport(id, "");
-                        return true;
-                    }
-                    KeyCode::Char('T') => {
-                        self.overlay = Overlay::None;
-                        self.open_im(id);
-                        self.input = "/tprequest ".into();
-                        self.cursor = self.input.len();
-                        return true;
-                    }
-                    KeyCode::Char('$') if id != self.agent() => {
-                        self.open_pay(id, None);
-                        return true;
-                    }
-                    _ => {}
+                    return true;
                 }
                 self.scroll_overlay(key.code);
                 return true;
             }
-            Overlay::Notecard { .. } => {
+            Overlay::Notecard { .. } | Overlay::Help { .. } => {
                 self.scroll_overlay(key.code);
                 return true;
             }
-            Overlay::Help => {
-                self.overlay = Overlay::None;
-                return true;
-            }
+            Overlay::Actions { .. } => return self.actions_key(key, now),
             Overlay::None => {}
         }
         if ctrl && key.code == KeyCode::Char(' ') {
@@ -2226,6 +2561,12 @@ impl App {
                 filter: Filter::All,
             };
             return true;
+        }
+        if self.chord(key, now) {
+            return true;
+        }
+        if self.config.keys == Keymap::Chat {
+            return self.chat_key(key, now);
         }
         if self.searching {
             return self.search_key(key);
@@ -2237,7 +2578,7 @@ impl App {
     }
 
     fn scroll_overlay(&mut self, key: KeyCode) {
-        if let Overlay::Notecard { scroll, .. } | Overlay::Inspect { scroll } = &mut self.overlay {
+        if let Overlay::Notecard { scroll, .. } | Overlay::Inspect { scroll } | Overlay::Help { scroll } = &mut self.overlay {
             match key {
                 KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
@@ -2270,19 +2611,33 @@ impl App {
     fn insert_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let menu = !self.menu_items().is_empty();
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc if self.config.keys == Keymap::Vim => {
                 self.mode = Mode::Normal;
                 self.stop_typing();
                 return true;
             }
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => self.insert_text("\n"),
             KeyCode::Enter => {
+                // A half-typed command is finished, not run: `/ho` + Enter makes `/home `.
+                let partial = self.menu_prefix().is_some_and(|word| !self.is_known_command(word));
+                if menu && partial && self.menu_complete() {
+                    return true;
+                }
                 self.submit(now);
                 return true;
             }
             KeyCode::PageUp => self.scroll += PAGE,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
+            KeyCode::Up if menu => {
+                self.menu.selected = self.menu.selected.min(self.menu_items().len() - 1).saturating_sub(1);
+                return true;
+            }
+            KeyCode::Down if menu => {
+                self.menu.selected = (self.menu.selected + 1).min(self.menu_items().len() - 1);
+                return true;
+            }
             KeyCode::Up => self.history_step(true),
             KeyCode::Down => self.history_step(false),
             KeyCode::Left => self.cursor = prev_boundary(&self.input, self.cursor),
@@ -2310,6 +2665,7 @@ impl App {
                 let n = next_boundary(&self.input, self.cursor);
                 self.input.drain(self.cursor..n);
             }
+            KeyCode::Tab if menu && self.menu_complete() => return true,
             KeyCode::Tab => self.complete_name(),
             KeyCode::Char(c) if !ctrl && !alt => {
                 let mut b = [0; 4];
@@ -2317,6 +2673,7 @@ impl App {
             }
             _ => return false,
         }
+        self.refresh_menu();
         self.note_typing(now);
         true
     }
@@ -2343,6 +2700,7 @@ impl App {
         self.history_pos = pos;
         self.input = pos.map_or_else(|| std::mem::take(&mut self.draft), |p| self.history[p].clone());
         self.cursor = self.input.len();
+        self.refresh_menu();
     }
 
     /// Tab completes the word before the cursor with a nearby or friend name.
@@ -2373,6 +2731,267 @@ impl App {
             self.input.replace_range(start..self.cursor, &name);
             self.cursor = start + name.len();
         }
+    }
+
+    // ---- the keyboard without modes ---------------------------------------
+
+    /// Chords no terminal multiplexer binds (Zellij takes Ctrl+g/q/p/n/s/o/t/h/b
+    /// and Alt+f/n/i/o/h/j/k/l, the arrows, `=`, `+`, `-`, `[`, `]` and `p`):
+    /// Alt+1-9 jump to a chat, Alt+a to the next unread one, F5/F6 step
+    /// through them, F1 is help, F2 the palette, F3 the sidebar.
+    fn chord(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let plain = key.modifiers.is_empty();
+        let n = self.world.buffers.len();
+        match key.code {
+            KeyCode::Char(c @ '1'..='9') if alt => self.switch(c as usize - '1' as usize),
+            KeyCode::Char('a') if alt => self.cycle_unread(true),
+            KeyCode::F(5) if plain => self.switch((self.current + n - 1) % n),
+            KeyCode::F(6) if plain => self.switch((self.current + 1) % n),
+            KeyCode::F(1) if plain => self.run_command(Cmd::Help, "", now),
+            KeyCode::F(2) if plain => self.run_command(Cmd::Palette, "", now),
+            KeyCode::F(3) if plain => {
+                if self.sidebar && self.focus == Focus::Sidebar {
+                    self.focus_composer();
+                } else {
+                    self.show_tab(self.tab);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The default keyboard: the composer takes every key that is not a
+    /// navigation key of the thing that has the focus. Typing never runs
+    /// anything by accident.
+    fn chat_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if self.focus == Focus::Sidebar && self.sidebar {
+            if self.sidebar_nav_key(key, now) {
+                return true;
+            }
+            // Text wins: whatever the list does not own is typed.
+            self.focus = Focus::Chat;
+        }
+        if key.code == KeyCode::Esc {
+            if !self.menu_items().is_empty() {
+                self.menu.dismissed = true;
+                self.menu.text.clone_from(&self.input);
+            } else if self.search.is_some() {
+                self.search = None;
+                self.scroll = 0;
+            }
+            return true;
+        }
+        self.insert_key(key, now)
+    }
+
+    fn sidebar_nav_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        let rows = self.rows();
+        let at = self.picked(&rows).and_then(|r| rows.iter().position(|x| *x == r)).unwrap_or(0);
+        match key.code {
+            KeyCode::Down => self.pick = rows.get((at + 1).min(rows.len().saturating_sub(1))).copied(),
+            KeyCode::Up => self.pick = rows.get(at.saturating_sub(1)).copied(),
+            KeyCode::Home => self.pick = rows.first().copied(),
+            KeyCode::End => self.pick = rows.last().copied(),
+            KeyCode::Left => self.cycle_tab(false),
+            KeyCode::Right => self.cycle_tab(true),
+            KeyCode::Enter => self.activate_row(now),
+            KeyCode::Esc => self.focus = Focus::Chat,
+            _ => return false,
+        }
+        true
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let order = [Tab::Radar, Tab::Friends, Tab::Go];
+        let n = order.len();
+        let i = order.iter().position(|t| *t == self.tab).unwrap_or(0);
+        self.tab = order[if forward { (i + 1) % n } else { (i + n - 1) % n }];
+        self.pick = None;
+    }
+
+    /// Enter on a sidebar row: a person opens the menu of what can be done
+    /// to them (the row's usual action first), a seat or an AO set acts.
+    fn activate_row(&mut self, now: Instant) {
+        let rows = self.rows();
+        match self.picked(&rows) {
+            Some(Row::Avatar(id)) => self.open_actions(id, Some(PersonAct::Inspect)),
+            Some(Row::Friend(id)) => self.open_actions(id, Some(PersonAct::Im)),
+            Some(Row::Person(id)) => self.open_actions(id, Some(PersonAct::TeleportTo)),
+            _ => self.default_action(now),
+        }
+    }
+
+    /// The row's usual action, as a double-click or the Open button does it:
+    /// inspect an avatar, IM a friend, sit, teleport in front, pick an AO set.
+    pub fn default_action(&mut self, now: Instant) {
+        self.answering(|app| app.default_action_now(now));
+    }
+
+    fn default_action_now(&mut self, now: Instant) {
+        let rows = self.rows();
+        match self.picked(&rows) {
+            Some(Row::Avatar(id)) => self.open_inspect(id),
+            Some(Row::Friend(id)) => self.open_im(id),
+            Some(Row::Sit(id)) => self.sit(id),
+            Some(Row::Person(id)) => self.teleport_in_front(id),
+            Some(Row::AoSet(i)) => {
+                let changes = self.ao.select(now, i);
+                self.animate(changes);
+            }
+            None => {}
+        }
+    }
+
+    pub fn open_actions(&mut self, id: Uuid, first: Option<PersonAct>) {
+        self.world.ask_name(id);
+        let mut items = if id == self.agent() {
+            vec![PersonAct::Inspect]
+        } else {
+            vec![
+                PersonAct::Inspect,
+                PersonAct::Im,
+                PersonAct::Pay,
+                PersonAct::Walk,
+                PersonAct::TeleportTo,
+                PersonAct::OfferTp,
+                PersonAct::RequestTp,
+            ]
+        };
+        if let Some(first) = first.filter(|f| items.contains(f)) {
+            items.retain(|a| *a != first);
+            items.insert(0, first);
+        }
+        self.overlay = Overlay::Actions {
+            target: id,
+            items,
+            selected: 0,
+        };
+        self.dirty = true;
+    }
+
+    fn actions_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let Overlay::Actions { target, items, selected } = &mut self.overlay else {
+            return false;
+        };
+        let target = *target;
+        let free = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let pick = match key.code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+                return true;
+            }
+            KeyCode::Up => {
+                *selected = selected.saturating_sub(1);
+                return true;
+            }
+            KeyCode::Down => {
+                *selected = (*selected + 1).min(items.len().saturating_sub(1));
+                return true;
+            }
+            KeyCode::Enter => items.get(*selected).copied(),
+            KeyCode::Char(c) if free => PersonAct::from_key(c).filter(|a| items.contains(a)),
+            _ => None,
+        };
+        if let Some(act) = pick {
+            self.overlay = Overlay::None;
+            self.person_act(target, act, now);
+        }
+        true
+    }
+
+    /// Does `act` to `id`: the one place the sidebar buttons, the actions
+    /// menu, Inspect and the keys of the vim keymap all end up.
+    pub fn person_act(&mut self, id: Uuid, act: PersonAct, now: Instant) {
+        self.answering(|app| app.person_act_now(id, act, now));
+    }
+
+    fn person_act_now(&mut self, id: Uuid, act: PersonAct, now: Instant) {
+        if act != PersonAct::OfferTp {
+            self.overlay = Overlay::None;
+        }
+        match act {
+            PersonAct::Inspect => self.open_inspect(id),
+            PersonAct::Im => self.open_im(id),
+            PersonAct::Pay => self.open_pay(id, None),
+            PersonAct::Walk => self.walk_to(id, now),
+            PersonAct::TeleportTo => self.teleport_in_front(id),
+            PersonAct::OfferTp => self.offer_teleport(id, ""),
+            // The message is typed, as in Firestorm's request dialog.
+            PersonAct::RequestTp => {
+                self.open_im(id);
+                self.compose("/tprequest ");
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The sidebar buttons: `act` on the selected person.
+    pub fn act_on_picked(&mut self, act: PersonAct, now: Instant) {
+        let rows = self.rows();
+        if let Some(Row::Avatar(id) | Row::Friend(id) | Row::Person(id)) = self.picked(&rows) {
+            self.person_act(id, act, now);
+        }
+    }
+
+    // ---- the `/command` menu ----------------------------------------------
+
+    /// The word after the slash while the line is still only that word.
+    fn menu_prefix(&self) -> Option<&str> {
+        let rest = self.input.strip_prefix('/')?;
+        if rest.chars().any(char::is_whitespace) || rest.chars().next().is_some_and(|c| !c.is_ascii_alphabetic()) {
+            return None;
+        }
+        Some(rest)
+    }
+
+    fn is_known_command(&self, word: &str) -> bool {
+        commands::find(word).is_some() || self.config.macros.contains_key(&word.to_lowercase())
+    }
+
+    /// Commands (and macros) the half-typed word could become; empty when
+    /// there is nothing to offer or it is not on screen.
+    pub fn menu_items(&self) -> Vec<commands::Suggestion> {
+        let typing = self.overlay == Overlay::None && !self.searching && self.focus == Focus::Chat;
+        let in_front = self.config.keys == Keymap::Chat || self.mode == Mode::Insert;
+        if !typing || !in_front || (self.menu.dismissed && self.menu.text == self.input) {
+            return Vec::new();
+        }
+        self.menu_prefix()
+            .map_or_else(Vec::new, |word| commands::suggestions(word, &self.config.macros))
+    }
+
+    /// Called after the line changes: back to the first row for a new word,
+    /// and a menu put away comes back once the line is not the same.
+    fn refresh_menu(&mut self) {
+        let prefix = self.menu_prefix().unwrap_or_default().to_owned();
+        if self.menu.prefix != prefix {
+            self.menu.prefix = prefix;
+            self.menu.selected = 0;
+        }
+        if self.menu.dismissed && self.menu.text != self.input {
+            self.menu.dismissed = false;
+        }
+    }
+
+    /// Tab, Enter on a half-typed word, or a click: the chosen row's name.
+    pub fn menu_complete(&mut self) -> bool {
+        let items = self.menu_items();
+        let Some(pick) = items.get(self.menu.selected.min(items.len().saturating_sub(1))) else {
+            return false;
+        };
+        let line = format!("/{} ", pick.name);
+        self.compose(&line);
+        true
+    }
+
+    pub fn menu_pick(&mut self, index: usize) {
+        self.menu.selected = index;
+        self.menu_complete();
     }
 
     fn toggle_tab(&mut self, tab: Tab) {
@@ -2452,7 +3071,7 @@ impl App {
                 self.searching = true;
                 self.search = Some(String::new());
             }
-            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('?') => self.overlay = Overlay::Help { scroll: 0 },
             KeyCode::Char('c') => self.close_buffer(),
             KeyCode::Char('k') => self.scroll += 1,
             KeyCode::Char('j') => self.scroll = self.scroll.saturating_sub(1),
@@ -2529,17 +3148,7 @@ impl App {
                 self.pick = None;
             }
             KeyCode::Esc => self.focus = Focus::Chat,
-            KeyCode::Enter => match row {
-                Some(Row::Avatar(id)) => self.open_inspect(id),
-                Some(Row::Friend(id)) => self.open_im(id),
-                Some(Row::Sit(id)) => self.sit(id),
-                Some(Row::Person(id)) => self.teleport_in_front(id),
-                Some(Row::AoSet(i)) => {
-                    let changes = self.ao.select(now, i);
-                    self.animate(changes);
-                }
-                None => {}
-            },
+            KeyCode::Enter => self.default_action(now),
             KeyCode::Char('p') if person.is_some() => {
                 if let Some(id) = person {
                     self.open_inspect(id);
@@ -2947,8 +3556,7 @@ impl App {
     fn open_im(&mut self, id: Uuid) {
         let i = self.im_buffer(id);
         self.switch(i);
-        self.focus = Focus::Chat;
-        self.mode = Mode::Insert;
+        self.focus_composer();
     }
 
     // ---- prompts and palette --------------------------------------------
@@ -3040,6 +3648,9 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Kind::Url { url } if key.code == KeyCode::Char('c') && key.modifiers.is_empty() => {
+                self.copy_urls.push(url.clone());
             }
             _ => match key.code {
                 KeyCode::Char('y') => self.answer(id, Answer::Yes),
@@ -3545,9 +4156,13 @@ mod tests {
     }
 
     #[test]
-    fn tui_inspect_popup_preserves_sidebar_and_opens_im() {
+    fn tui_vim_inspect_popup_preserves_sidebar_and_opens_im() {
         let now = Instant::now();
-        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let config = Config {
+            keys: Keymap::Vim,
+            ..Config::default()
+        };
+        let mut app = App::new(&crate::login::offline(), config, false, now);
         let friend = Uuid::from_u128(77);
         app.friends.form(friend);
         app.tab = Tab::Friends;
@@ -3601,6 +4216,11 @@ mod tests {
         assert_eq!(prompt.body, "Visit this page\nhttps://example.invalid/page");
         let id = prompt.id;
         app.open_dialog(None);
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), now);
+        assert_eq!(app.copy_urls, ["https://example.invalid/page"]);
+        assert!(app.open_urls.is_empty());
+        assert!(matches!(app.overlay, Overlay::Dialog { id: current, .. } if current == id));
+        assert_eq!(app.dialogs.len(), 1);
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
         assert_eq!(app.dialogs.len(), 1);
         assert!(app.open_urls.is_empty());
@@ -3625,6 +4245,16 @@ mod tests {
             assert_eq!(app.dialogs.len(), 1);
             app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), now);
         }
+    }
+
+    #[test]
+    fn tui_url_copy_failure_is_visible_in_the_current_chat() {
+        let now = Instant::now();
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        app.url_copy_failed("write failed");
+        let local = app.world.find(BufferKind::Local).expect("local chat");
+        let line = app.world.buffers[local].lines.back().expect("error line");
+        assert_eq!(line.text, tr!("tui-url-copy-failed", reason = "write failed"));
     }
 
     #[test]
@@ -3849,7 +4479,11 @@ mod tests {
     #[test]
     fn tui_pay_resident_flow_confirmation_receipt_and_rlva() {
         let now = Instant::now();
-        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        let config = Config {
+            keys: Keymap::Vim,
+            ..Config::default()
+        };
+        let mut app = App::new(&crate::login::offline(), config, false, now);
         let friend = Uuid::from_u128(77);
         app.friends.form(friend);
         app.world.set_legacy_name(friend, "Bob", "Resident");
@@ -3950,5 +4584,283 @@ mod tests {
         assert_eq!(app.overlay, Overlay::None);
         app.open_pay(friend, Some(5));
         assert_eq!(app.overlay, Overlay::None);
+    }
+    // ---- the modeless keyboard and the command registry ------------------
+
+    fn press(app: &mut App, code: KeyCode, now: Instant) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE), now);
+    }
+
+    fn type_text(app: &mut App, text: &str, now: Instant) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c), now);
+        }
+    }
+
+    fn chat_app(now: Instant) -> App {
+        let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
+        app.out.clear();
+        app
+    }
+
+    fn spoken(app: &App) -> Vec<String> {
+        app.out
+            .iter()
+            .filter_map(|c| match c {
+                NetCommand::Chat {
+                    message,
+                    chat_type: ChatType::Normal,
+                    ..
+                } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Nothing but the typing indicator went out.
+    fn only_typing(app: &App) -> bool {
+        app.out.iter().all(|c| {
+            matches!(
+                c,
+                NetCommand::Chat {
+                    chat_type: ChatType::StartTyping | ChatType::StopTyping,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn last_line(app: &App, kind: BufferKind) -> String {
+        let i = app.world.find(kind).expect("buffer");
+        app.world.buffers[i].lines.back().map(|l| l.text.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn tui_command_word_leaves_chat_syntax_alone() {
+        assert_eq!(command_word("home"), Some("home"));
+        assert_eq!(command_word("pay Bob 10"), Some("pay"));
+        assert_eq!(command_word("Tp"), Some("Tp"));
+        for chat in ["w hi", "s", "me waves", "ME waves", "3 attack", "/shrug", "", " x", "home!", "me'"] {
+            assert_eq!(command_word(chat), None, "{chat:?}");
+        }
+    }
+
+    #[test]
+    fn tui_typing_is_text_after_escape_a_click_or_in_the_sidebar() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        press(&mut app, KeyCode::Esc, now);
+        type_text(&mut app, "stand", now);
+        assert_eq!(app.input, "stand");
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(only_typing(&app), "typing a word must not run a command: {:?}", app.out);
+
+        app.input.clear();
+        app.cursor = 0;
+        app.show_tab(Tab::Go);
+        assert_eq!(app.focus, Focus::Sidebar);
+        type_text(&mut app, "hello", now);
+        assert_eq!(app.input, "hello", "a key the list does not own is typed");
+        assert_eq!(app.focus, Focus::Chat);
+        assert_eq!(app.mode, Mode::Insert, "there is no mode to leave");
+        assert_eq!(app.tab, Tab::Go);
+    }
+
+    #[test]
+    fn tui_unknown_slash_word_is_refused_in_the_chat_in_front() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        app.input = "/zzz hello".into();
+        app.submit(now);
+        assert!(spoken(&app).is_empty(), "{:?}", app.out);
+        assert_eq!(last_line(&app, BufferKind::Local), tr!("tui-unknown-command", word = "zzz"));
+
+        app.input = "/hom".into();
+        app.submit(now);
+        assert_eq!(
+            last_line(&app, BufferKind::Local),
+            tr!("tui-unknown-command-suggest", word = "hom", suggestion = "home")
+        );
+        assert!(spoken(&app).is_empty());
+    }
+
+    #[test]
+    fn tui_slash_chat_syntax_is_still_sent_and_say_is_literal() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        for line in ["/me waves", "/3 attack", "/say /bow", "hello"] {
+            app.input = line.into();
+            app.submit(now);
+        }
+        let sent: Vec<_> = app
+            .out
+            .iter()
+            .chain(app.paced.iter().map(|(_, c)| c))
+            .filter_map(|c| match c {
+                NetCommand::Chat { message, channel, .. } => Some((message.as_str(), *channel)),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.contains(&("waves", 0)) || sent.contains(&("/me waves", 0)), "{sent:?}");
+        assert!(sent.contains(&("attack", 3)), "{sent:?}");
+        assert!(sent.contains(&("/bow", 0)), "{sent:?}");
+        assert!(sent.contains(&("hello", 0)), "{sent:?}");
+    }
+
+    #[test]
+    fn tui_slash_menu_completes_and_stays_out_of_the_way() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        assert!(app.menu_items().is_empty(), "a bare composer has no menu");
+        type_text(&mut app, "/ho", now);
+        assert_eq!(app.menu_items().first().map(|s| s.name.as_str()), Some("home"));
+
+        // Enter finishes a half-typed command instead of running it.
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.input, "/home ");
+        assert!(only_typing(&app), "{:?}", app.out);
+
+        // Tab does the same; the menu is gone once the word has arguments.
+        app.input.clear();
+        app.cursor = 0;
+        type_text(&mut app, "/who", now);
+        press(&mut app, KeyCode::Tab, now);
+        assert_eq!(app.input, "/who ");
+        assert!(app.menu_items().is_empty());
+
+        // Esc puts the menu away until the line changes.
+        app.input.clear();
+        app.cursor = 0;
+        type_text(&mut app, "/p", now);
+        assert!(!app.menu_items().is_empty());
+        press(&mut app, KeyCode::Esc, now);
+        assert!(app.menu_items().is_empty());
+        assert_eq!(app.input, "/p");
+        type_text(&mut app, "a", now);
+        assert!(!app.menu_items().is_empty());
+
+        // Chat syntax gets no menu.
+        for line in ["/w ", "/3", "//", "/me "] {
+            app.input = line.into();
+            app.cursor = line.len();
+            assert!(app.menu_items().is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn tui_alt_digits_and_function_keys_switch_chats_without_a_mode() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let im = app.world.buffer(BufferKind::Im(Uuid::from_u128(5)), || "Bob".into());
+        assert_eq!(im, 2, "Local, System, then the IM");
+        app.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT), now);
+        assert_eq!(app.current, 2);
+        press(&mut app, KeyCode::F(5), now);
+        assert_eq!(app.current, 1);
+        press(&mut app, KeyCode::F(6), now);
+        assert_eq!(app.current, 2);
+        press(&mut app, KeyCode::F(1), now);
+        assert!(matches!(app.overlay, Overlay::Help { .. }));
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(app.overlay, Overlay::None);
+        press(&mut app, KeyCode::F(2), now);
+        assert!(matches!(app.overlay, Overlay::Palette { .. }));
+        press(&mut app, KeyCode::Esc, now);
+        press(&mut app, KeyCode::F(3), now);
+        assert_eq!(app.focus, Focus::Sidebar);
+        press(&mut app, KeyCode::F(3), now);
+        assert_eq!(app.focus, Focus::Chat);
+    }
+
+    #[test]
+    fn tui_actions_menu_opens_from_the_keyboard_and_takes_a_letter_or_enter() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let friend = Uuid::from_u128(77);
+        app.friends.form(friend);
+        app.world.set_legacy_name(friend, "Bob", "Resident");
+        app.show_tab(Tab::Friends);
+        press(&mut app, KeyCode::Down, now);
+        press(&mut app, KeyCode::Enter, now);
+        let Overlay::Actions { target, items, .. } = app.overlay.clone() else {
+            panic!("expected the actions menu, got {:?}", app.overlay);
+        };
+        assert_eq!(target, friend);
+        assert_eq!(items.first(), Some(&PersonAct::Im), "a friend's usual action leads");
+        assert!(items.contains(&PersonAct::Pay) && items.contains(&PersonAct::OfferTp));
+
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(app.overlay, Overlay::None);
+
+        press(&mut app, KeyCode::Enter, now);
+        type_text(&mut app, "p", now);
+        assert!(matches!(app.overlay, Overlay::Pay(PayOverlay { to, .. }) if to == friend));
+        press(&mut app, KeyCode::Esc, now);
+
+        app.show_tab(Tab::Friends);
+        press(&mut app, KeyCode::Enter, now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.world.buffers[app.current].kind, BufferKind::Im(friend));
+        assert_eq!(app.focus, Focus::Chat);
+    }
+
+    #[test]
+    fn tui_commands_cover_what_the_old_keys_did() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let run = |app: &mut App, line: &str| {
+            app.input = line.into();
+            app.submit(now);
+        };
+        run(&mut app, "/sidebar off");
+        assert!(!app.sidebar);
+        run(&mut app, "/sidebar");
+        assert!(app.sidebar);
+        run(&mut app, "/go");
+        assert_eq!((app.tab, app.focus), (Tab::Go, Focus::Sidebar));
+        run(&mut app, "/friends");
+        assert_eq!(app.tab, Tab::Friends);
+        run(&mut app, "/radar");
+        assert_eq!(app.tab, Tab::Radar);
+        run(&mut app, "/find hello");
+        assert_eq!(app.search.as_deref(), Some("hello"));
+        run(&mut app, "/palette tp");
+        assert!(matches!(&app.overlay, Overlay::Palette { query, .. } if query == "tp"));
+        app.overlay = Overlay::None;
+        run(&mut app, "/help");
+        assert!(matches!(app.overlay, Overlay::Help { .. }));
+        app.overlay = Overlay::None;
+        run(&mut app, "/help pay");
+        assert!(
+            last_line(&app, BufferKind::Local).starts_with("/pay"),
+            "{}",
+            last_line(&app, BufferKind::Local)
+        );
+        run(&mut app, "/dialogs");
+        assert_eq!(last_line(&app, BufferKind::Local), tr!("tui-no-dialogs"));
+        run(&mut app, "/ao off");
+        assert!(!app.ao.enabled);
+        run(&mut app, "/ao on");
+        assert!(app.ao.enabled);
+        run(&mut app, "/ao nonsense");
+        assert_eq!(last_line(&app, BufferKind::Local), tr!("tui-usage-ao"));
+    }
+
+    #[test]
+    fn tui_vim_keymap_keeps_its_modes() {
+        let now = Instant::now();
+        let config = Config {
+            keys: Keymap::Vim,
+            ..Config::default()
+        };
+        let mut app = App::new(&crate::login::offline(), config, false, now);
+        assert_eq!(app.mode, Mode::Insert);
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, KeyCode::Char('i'), now);
+        assert_eq!(app.mode, Mode::Insert);
+        press(&mut app, KeyCode::Esc, now);
+        press(&mut app, KeyCode::Char('a'), now);
+        assert_eq!((app.tab, app.focus), (Tab::Go, Focus::Sidebar));
     }
 }

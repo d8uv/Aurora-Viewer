@@ -5,6 +5,7 @@ pub mod ao;
 pub mod app;
 pub mod auth;
 pub mod cli;
+pub mod commands;
 pub mod composer;
 pub mod config;
 pub mod dialogs;

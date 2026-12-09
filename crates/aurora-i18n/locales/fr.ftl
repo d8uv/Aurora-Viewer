@@ -49,30 +49,21 @@ tui-help =
     Sans compte, il est demandé avant le verrouillage du profil.
     Réglages globaux : ~/.config/aurora-tui/config.toml et macros.toml.
     Chaque profil de compte a son config.toml ; les options en ligne de commande priment.
-tui-keys =
-    INSERTION
-      Entrée envoie    Échap NORMAL    Haut/Bas historique    PageUp/PageDown défile
-      /w chuchoter  /s crier  /me ou : émote  /N canal  // dernier canal
-      /tp SLurl  /home  /walk nom  /stop  /sit nom  /stand  /groundsit  /im nom
-      /tprequest et /tpoffer dans un IM  /pay [nom] [montant]  /balance
-      /group nom  /outfit nom  /afk  /close  /quit  /help
-      Ctrl+Espace palette (tenues, repères, notes, AO, discussions)
-    NORMAL
-      i ou Entrée INSERTION    1-9 discussion    [ ] précédente/suivante    Tab non lue
-      j/k g/G PageUp/PageDown défile    / recherche    c ferme la discussion
-      r radar    p profil    f amis    a aller : s’asseoir, se téléporter, AO
-      s affiche ou masque le panneau
-      dans le panneau : j/k g/G choisit, h/l onglet, Entrée agit sur la ligne,
-      m IM, $ payer en L$, w marcher vers (20 m), t propose une téléportation, T demande une téléportation
-      n/N animation suivante/précédente    A AO oui/non    S AO assis oui/non
-      C active/désactive le cycle automatique (mode et commandes dans Aller)
-      o tenues    d dialogues    x se lever    z absent    ? aide
+tui-help-keys =
+    Écrivez pour discuter. Une ligne qui commence par / est une commande : un menu les liste pendant la saisie.
+    Entrée envoie    Haut/Bas historique    PageUp/PageDown défile    Tab complète un nom ou une commande
+    /w chuchoter  /s crier  /me ou : émote  /3 texte sur le canal 3  // dernier canal
+    Ctrl+Espace ou F2 palette    F1 cette aide    F3 panneau    Échap revient en arrière
+    Alt+1-9 numéro de discussion    Alt+a prochaine non lue    F5/F6 discussion précédente/suivante
+    Panneau : Haut/Bas choisit, Gauche/Droite onglet, Entrée agit (une personne ouvre un menu), Échap revient à la saisie
     Ctrl+C deux fois : se déconnecter et quitter
-    SOURIS
-      Cliquer sur une discussion ou un onglet pour changer, une ligne pour choisir
-      Double-clic pour ouvrir ; molette pour défiler ; Envoyer pour envoyer
-      Cliquer sur le nom au-dessus de la saisie pour choisir une discussion
-tui-help-title = Touches
+    Souris : cliquer sur discussions, onglets, lignes et boutons ; la molette défile ; Envoyer ou Entrée
+tui-help-keys-vim =
+    Touches vim (keys = "vim") : Échap quitte la saisie pour NORMAL, i ou Entrée y revient.
+    NORMAL : 1-9 discussion  [ ] précédente/suivante  Tab non lue  j/k g/G défile  / recherche  c ferme
+      r radar  f amis  a aller  p profil  s panneau  o tenues  d dialogues  x se lever  z absent  ? aide
+      n/N animation  A AO  S AO assis  C cycle    dans le panneau : j/k g/G h/l Entrée m $ w t T
+tui-help-title = Touches et commandes
 tui-close-hint = Échap ferme
 tui-quit-confirm = Appuyez de nouveau sur Ctrl+C pour vous déconnecter et quitter.
 tui-logging-out = Déconnexion…
@@ -124,7 +115,9 @@ tui-region-restart = La région redémarre dans { $seconds ->
     }.
 tui-dialog-from = { $object } (appartient à { $owner })
 tui-url-open = Ouvrir le lien
-tui-url-hint = y ouvre le lien, n refuse, x ignore, Échap le garde pour plus tard
+tui-url-actions-hint = y ouvre, c copie, n refuse, x ignore, Échap garde pour plus tard
+tui-url-copy = Copier le lien
+tui-url-copy-failed = Impossible d’envoyer le lien au presse-papiers du terminal : { $reason }
 tui-url-invalid = Seuls les liens HTTP et HTTPS sans caractères de contrôle peuvent être ouverts.
 tui-url-open-failed = Impossible d’ouvrir { $url } : { $reason }
 tui-question = Un script demande à : { $permissions }
@@ -199,6 +192,68 @@ tui-tprequest-offline = { $name } est hors ligne : une demande de téléportatio
 tui-tprequest-sent = Téléportation demandée à { $name }.
 tui-usage-tprequest = Utilisation : /tprequest message, dans un IM
 tui-usage-tpoffer = Utilisation : /tpoffer message, dans un IM
+tui-help-commands = Commandes
+tui-help-hint = Haut/Bas défile, Échap ferme
+tui-composer-hint = Écrivez pour discuter · / pour les commandes · F1 aide
+tui-command-menu-hint = Tab complète · Haut/Bas choisit · Échap masque
+tui-actions-hint = Une lettre, ou Haut/Bas puis Entrée · Échap ferme
+tui-dialog-pending = { $count ->
+    [one] { $count } dialogue en attente : /dialogs l’ouvre
+   *[other] { $count } dialogues en attente : /dialogs les ouvre
+    }
+tui-unknown-command = Commande inconnue : /{ $word }. /help liste les commandes ; /say l’envoie comme texte.
+tui-unknown-command-suggest = Commande inconnue : /{ $word }. Vouliez-vous dire /{ $suggestion } ? (/say l’envoie comme texte.)
+tui-usage-say = Utilisation : /say texte — l’envoie tel quel, même avec une barre oblique au début
+tui-usage-who = Utilisation : /who partie du nom d’une personne proche ou d’un ami, ou un UUID
+tui-usage-ao = Utilisation : /ao [on|off|sits|cycle|next|prev|set nom]   (sits et cycle acceptent on ou off)
+tui-ao-no-set = Aucun ensemble AO ne correspond à { $name }.
+tui-no-dialogs = Aucun dialogue en attente.
+tui-kind-person = Personne
+tui-kind-command = Commande
+tui-action-teleport = Se téléporter vers
+tui-cmd-help = Affiche ces touches et commandes, ou décrit une commande
+tui-cmd-help-args = [commande]
+tui-cmd-im = Ouvre un message instantané avec une personne proche ou un ami
+tui-cmd-im-args = <nom>
+tui-cmd-pay = Paie des L$ à quelqu’un (dans un IM, à l’interlocuteur)
+tui-cmd-pay-args = [nom] [montant]
+tui-cmd-tp = Se téléporte vers un lieu
+tui-cmd-tp-args = <Région/x/y/z ou SLurl>
+tui-cmd-home = Se téléporte à la maison
+tui-cmd-sit = S’assoit sur le siège le plus proche, ou sur un siège par son nom
+tui-cmd-sit-args = [nom du siège]
+tui-cmd-stand = Se lève
+tui-cmd-groundsit = S’assoit par terre
+tui-cmd-walk = Marche vers une personne proche (Échap ou /stop annule)
+tui-cmd-walk-args = <nom>
+tui-cmd-stop = Arrête la marche
+tui-cmd-tpoffer = Propose une téléportation vers vous : dans son IM, ou donnez d’abord son UUID
+tui-cmd-tpoffer-args = [uuid] [message]
+tui-cmd-tprequest = Demande à quelqu’un de vous téléporter vers lui (dans son IM)
+tui-cmd-tprequest-args = [message]
+tui-cmd-who = Affiche le profil de quelqu’un : noms, lieu, texte flottant
+tui-cmd-who-args = [nom]
+tui-cmd-group = Ouvre le chat d’un groupe
+tui-cmd-group-args = <nom du groupe>
+tui-cmd-outfit = Porte une tenue enregistrée, ou en propose le choix
+tui-cmd-outfit-args = [nom]
+tui-cmd-ao = Gestionnaire d’animations : on, off, sits, cycle, next, prev ou set
+tui-cmd-ao-args = [on|off|sits|cycle|next|prev|set nom]
+tui-cmd-afk = Active ou désactive l’absence
+tui-cmd-balance = Affiche votre solde en L$
+tui-cmd-radar = Affiche qui est à proximité
+tui-cmd-friends = Affiche vos amis
+tui-cmd-go = Affiche les sièges, les personnes où aller et les ensembles AO
+tui-cmd-dialogs = Ouvre les dialogues de scripts et les offres en attente
+tui-cmd-find = N’affiche que les lignes contenant le texte ; sans texte, efface le filtre
+tui-cmd-find-args = [texte]
+tui-cmd-sidebar = Affiche ou masque le panneau
+tui-cmd-sidebar-args = [on|off]
+tui-cmd-palette = Ouvre la palette : tenues, lieux, personnes, discussions, commandes
+tui-cmd-say = Envoie le texte tel quel, même s’il commence par une barre oblique
+tui-cmd-say-args = <texte>
+tui-cmd-close = Ferme cette discussion
+tui-cmd-quit = Se déconnecte et quitte
 tui-teleport-avatar = Téléportation devant { $name }…
 tui-teleport-avatar-unknown = La position de { $name } n’est pas encore connue.
 tui-dir-n = nord

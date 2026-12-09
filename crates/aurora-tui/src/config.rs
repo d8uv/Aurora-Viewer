@@ -114,6 +114,27 @@ impl ListNameFormat {
     }
 }
 
+/// How the keyboard works. `Chat` (the default) has no modes: the composer
+/// always takes typing, shortcuts are typed `/commands`, the palette and a few
+/// chords no terminal multiplexer binds. `Vim` adds the INSERT/NORMAL layer
+/// with single-letter keys, for people who ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Keymap {
+    #[default]
+    Chat,
+    Vim,
+}
+
+impl Keymap {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chat" | "default" | "modeless" => Some(Self::Chat),
+            "vim" | "modal" => Some(Self::Vim),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub account: Option<String>,
@@ -127,6 +148,7 @@ pub struct Config {
     pub split_delay_ms: u64,
     pub show_sidebar: bool,
     pub list_names: ListNameFormat,
+    pub keys: Keymap,
     pub macros: BTreeMap<String, String>,
 }
 
@@ -150,6 +172,7 @@ impl Default for Config {
             split_delay_ms: 375,
             show_sidebar: true,
             list_names: ListNameFormat::Legacy,
+            keys: Keymap::Chat,
             macros: BTreeMap::new(),
         }
     }
@@ -199,6 +222,11 @@ impl Config {
             && let Some(fmt) = ListNameFormat::parse(&raw)
         {
             c.list_names = fmt;
+        }
+        if let Some(raw) = s("keys")
+            && let Some(keys) = Keymap::parse(&raw)
+        {
+            c.keys = keys;
         }
         for (k, v) in macros {
             if let Value::Str(cmd) = v {
@@ -254,5 +282,15 @@ mod tests {
         assert_eq!(c.afk_reply, "Away \"brb\"");
         assert_eq!(c.macros["atk"], "/3 attack");
         assert_eq!(c.macros["def"], "/3 defend");
+    }
+
+    #[test]
+    fn keymap_defaults_to_chat_and_vim_is_opt_in() {
+        let none = Table::new();
+        assert_eq!(Config::from_tables(&none, &none).keys, Keymap::Chat);
+        let (t, _) = parse("keys = \"vim\"\n");
+        assert_eq!(Config::from_tables(&t, &none).keys, Keymap::Vim);
+        let (t, _) = parse("keys = \"emacs\"\n");
+        assert_eq!(Config::from_tables(&t, &none).keys, Keymap::Chat);
     }
 }

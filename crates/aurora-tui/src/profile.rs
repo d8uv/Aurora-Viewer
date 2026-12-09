@@ -95,7 +95,7 @@ impl Profile {
         }
         writeln!(
             file,
-            "# far = 64\n# bandwidth = 500\n# rlva = false\n# sidebar = true\n# list_names = \"legacy\""
+            "# far = 64\n# bandwidth = 500\n# rlva = false\n# sidebar = true\n# list_names = \"legacy\"\n# keys = \"chat\"  # \"vim\" adds INSERT/NORMAL modes"
         )
     }
 

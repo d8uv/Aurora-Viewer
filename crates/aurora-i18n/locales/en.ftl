@@ -49,30 +49,21 @@ tui-help =
     Without an account, you are prompted before the profile is locked.
     Global defaults: ~/.config/aurora-tui/config.toml and macros.toml.
     Each username profile has its own config.toml; CLI options take precedence.
-tui-keys =
-    INSERT
-      Enter send    Esc NORMAL    Up/Down history    PageUp/PageDown scroll
-      /w whisper  /s shout  /me or : emote  /N channel  // last channel
-      /tp SLurl  /home  /walk name  /stop  /sit name  /stand  /groundsit  /im name
-      /tprequest and /tpoffer in an IM  /pay [name] [amount]  /balance
-      /group name  /outfit name  /afk  /close  /quit  /help
-      Ctrl+Space palette (outfits, landmarks, notecards, AO, buffers)
-    NORMAL
-      i or Enter INSERT    1-9 buffer    [ ] previous/next    Tab unread
-      j/k g/G PageUp/PageDown scroll    / search    c close buffer
-      r radar    p inspect    f friends    a go: sit, teleport to someone, AO
-      s show or hide the sidebar
-      in the sidebar: j/k g/G select, h/l tab, Enter acts on the row,
-      m IM, $ pay L$, w walk to (20 m), t offer teleport, T request teleport
-      n/N next/previous animation    A AO on/off    S AO sits on/off
-      C toggle auto-cycle (Go shows the cycle mode and controls)
-      o outfits    d dialogs    x stand up    z AFK    ? help
+tui-help-keys =
+    Type to chat. A line that starts with / is a command: a menu lists them as you type.
+    Enter sends    Up/Down sent history    PageUp/PageDown scroll    Tab completes a name or command
+    /w whisper  /s shout  /me or : emote  /3 text on channel 3  // the last channel
+    Ctrl+Space or F2 palette    F1 this help    F3 sidebar    Esc backs out
+    Alt+1-9 chat number    Alt+a next unread    F5/F6 previous/next chat
+    Sidebar: Up/Down choose, Left/Right tab, Enter acts (a person opens a menu), Esc returns to typing
     Ctrl+C twice: log out and quit
-    MOUSE
-      Click chats or tabs to switch, rows to select; double-click to open
-      Wheel scrolls chat or sidebar; click the composer to edit, Send to send
-      Click the chat name above the composer to choose a chat in a small pane
-tui-help-title = Keys
+    Mouse: click chats, tabs, rows and buttons; the wheel scrolls; click Send or press Enter
+tui-help-keys-vim =
+    Vim keys (keys = "vim"): Esc leaves typing for NORMAL, i or Enter comes back.
+    NORMAL: 1-9 chat  [ ] previous/next  Tab unread  j/k g/G scroll  / search  c close
+      r radar  f friends  a go  p inspect  s sidebar  o outfits  d dialogs  x stand  z AFK  ? help
+      n/N animation  A AO  S AO sits  C cycle    in the sidebar: j/k g/G h/l Enter m $ w t T
+tui-help-title = Keys and commands
 tui-close-hint = Esc closes
 tui-quit-confirm = Press Ctrl+C again to log out and quit.
 tui-logging-out = Logging out…
@@ -124,7 +115,9 @@ tui-region-restart = The region restarts in { $seconds ->
     }.
 tui-dialog-from = { $object } (owned by { $owner })
 tui-url-open = Open link
-tui-url-hint = y opens link, n declines, x ignores, Esc keeps it for later
+tui-url-actions-hint = y opens, c copies, n declines, x ignores, Esc keeps it for later
+tui-url-copy = Copy link
+tui-url-copy-failed = Could not send the link to the terminal clipboard: { $reason }
 tui-url-invalid = Only HTTP and HTTPS links without control characters can be opened.
 tui-url-open-failed = Could not open { $url }: { $reason }
 tui-question = A script asks to: { $permissions }
@@ -199,6 +192,68 @@ tui-tprequest-offline = { $name } is offline: a teleport request needs them onli
 tui-tprequest-sent = Teleport requested from { $name }.
 tui-usage-tprequest = Usage: /tprequest message, in an IM
 tui-usage-tpoffer = Usage: /tpoffer message, in an IM
+tui-help-commands = Commands
+tui-help-hint = Up/Down scroll, Esc closes
+tui-composer-hint = Type to chat · / for commands · F1 help
+tui-command-menu-hint = Tab completes · Up/Down choose · Esc hides
+tui-actions-hint = A letter, or Up/Down and Enter · Esc closes
+tui-dialog-pending = { $count ->
+    [one] { $count } dialog waiting: /dialogs opens it
+   *[other] { $count } dialogs waiting: /dialogs opens them
+    }
+tui-unknown-command = Unknown command /{ $word }. /help lists the commands; /say sends it as text.
+tui-unknown-command-suggest = Unknown command /{ $word }. Did you mean /{ $suggestion }? (/say sends it as text.)
+tui-usage-say = Usage: /say text — sends it exactly as typed, even with a leading slash
+tui-usage-who = Usage: /who part of a nearby or friend's name, or a UUID
+tui-usage-ao = Usage: /ao [on|off|sits|cycle|next|prev|set name]   (sits and cycle take on or off)
+tui-ao-no-set = No AO set matches { $name }.
+tui-no-dialogs = No dialogs waiting.
+tui-kind-person = Person
+tui-kind-command = Command
+tui-action-teleport = Teleport to
+tui-cmd-help = Show these keys and commands, or describe one command
+tui-cmd-help-args = [command]
+tui-cmd-im = Open an instant message with someone nearby or a friend
+tui-cmd-im-args = <name>
+tui-cmd-pay = Pay someone L$ (in an IM, the other person)
+tui-cmd-pay-args = [name] [amount]
+tui-cmd-tp = Teleport to a place
+tui-cmd-tp-args = <Region/x/y/z or SLurl>
+tui-cmd-home = Teleport home
+tui-cmd-sit = Sit on the nearest seat, or one matching a name
+tui-cmd-sit-args = [seat name]
+tui-cmd-stand = Stand up
+tui-cmd-groundsit = Sit on the ground
+tui-cmd-walk = Walk to someone nearby (Esc or /stop cancels)
+tui-cmd-walk-args = <name>
+tui-cmd-stop = Stop walking
+tui-cmd-tpoffer = Offer a teleport to you: in their IM, or give their UUID first
+tui-cmd-tpoffer-args = [uuid] [message]
+tui-cmd-tprequest = Ask someone to teleport you to them (in their IM)
+tui-cmd-tprequest-args = [message]
+tui-cmd-who = Inspect someone: names, place, overhead text
+tui-cmd-who-args = [name]
+tui-cmd-group = Open a group chat
+tui-cmd-group-args = <group name>
+tui-cmd-outfit = Wear a saved outfit, or pick one
+tui-cmd-outfit-args = [name]
+tui-cmd-ao = Animation overrider: on, off, sits, cycle, next, prev or set
+tui-cmd-ao-args = [on|off|sits|cycle|next|prev|set name]
+tui-cmd-afk = Turn away on or off
+tui-cmd-balance = Show your L$ balance
+tui-cmd-radar = Show who is nearby
+tui-cmd-friends = Show your friends
+tui-cmd-go = Show seats, people to go to and AO sets
+tui-cmd-dialogs = Open the waiting script dialogs and offers
+tui-cmd-find = Show only chat lines containing the text; no text clears it
+tui-cmd-find-args = [text]
+tui-cmd-sidebar = Show or hide the sidebar
+tui-cmd-sidebar-args = [on|off]
+tui-cmd-palette = Open the palette: outfits, places, people, chats, commands
+tui-cmd-say = Send text exactly as typed, even when it starts with a slash
+tui-cmd-say-args = <text>
+tui-cmd-close = Close this chat
+tui-cmd-quit = Log out and quit
 tui-teleport-avatar = Teleporting in front of { $name }…
 tui-teleport-avatar-unknown = The position of { $name } is not known yet.
 tui-dir-n = north
