@@ -65,6 +65,14 @@ shows you the others:
    on a person opens a menu of what you can do to them (a letter or
    `Up`/`Down` + `Enter`); a double-click does the usual action at once.
 
+The bottom bar keeps the main keys visible, including `F5`/`F6` to change
+chats when the chat list is hidden in a narrow pane. The sidebar shows its
+tab commands and, when focused, how to select a row and open its actions.
+Use `F3` again or `Esc` to return to the composer.
+Command buttons act on the selected person when clicked; when typed, `/walk`,
+`/who`, `/im` and `/pay` take a name. `/tprequest` is typed in that person's
+IM, while `/tpoffer` takes a UUID outside an IM.
+
 Every action is a command with a name, so the three ways cannot drift apart:
 `/help` lists them (`F1`), `/help pay` describes one, and the palette shows
 each command's typed form beside its description.
@@ -144,7 +152,7 @@ on the selected line for screen readers.
   animation, `/ao cycle` toggles automatic cycling and `/ao set name` picks
   a set.
 
-**Walk to** (in a person's menu, the **Walk to** button, or `/walk name`)
+**Walk to** (in a person's menu, the **/walk** button, or `/walk name`)
 is a separate alternative when teleport routing sends you to a landing zone.
 It uses ordinary simulator movement, never overrides parcel access or routing.
 The person must have a precise object-update position within **20 m** (not
@@ -162,10 +170,11 @@ Mouse support is enabled automatically:
 - Click a chat in the left rail or a sidebar tab to switch to it.
   In a narrow pane, click the chat name above the composer to open a chat
   picker instead.
-- Click a sidebar row to select it; double-click or press **Open** to act.
-  Selecting a seat or a person once never sits or teleports you.
-- The sidebar's **IM**, **Pay**, **Offer TP** and **Request TP** buttons act on the
-  selected person. Click the **L$** balance in the header to refresh it.
+- Click a sidebar row to select it; double-click to perform its usual action.
+  In Go, **Open** does the same. Selecting a seat or a person once never sits
+  or teleports you.
+- The sidebar's **/im**, **/pay**, **/tpoffer** and **/tprequest** buttons act
+  on the selected person. Click the **L$** balance in the header to refresh it.
 - Scroll over chat to read earlier messages, or over the sidebar to select
   its rows. Scroll over the left rail to switch chats.
 - Click in the composer to position the cursor, and **Send** to send.

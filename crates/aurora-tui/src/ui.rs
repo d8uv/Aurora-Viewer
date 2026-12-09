@@ -378,7 +378,13 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         mouse.query.clone_from(query);
     }
     let area = frame.area();
-    let [status, body, composer] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(3)]).areas(area);
+    let [status, body, composer, hints] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     draw_status(frame, app, status, mouse);
     let mut center = body;
     if area.width >= RAIL_MIN_WIDTH {
@@ -403,6 +409,7 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
     draw_typing(frame, app, typing);
     mouse.add(composer, Target::Composer);
     draw_composer(frame, app, composer, mouse);
+    draw_navigation_hints(frame, hints);
     draw_command_menu(frame, app, composer, mouse);
     if app.overlay != Overlay::None {
         mouse.targets.clear();
@@ -428,6 +435,20 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
             draw_text_overlay(frame, tr!("tui-help-title"), lines, *scroll, tr!("tui-help-hint"), mouse);
         }
     }
+}
+
+fn draw_navigation_hints(frame: &mut Frame, area: Rect) {
+    let full = tr!("tui-navigation-hints");
+    let compact = tr!("tui-navigation-hints-compact");
+    let minimal = tr!("tui-navigation-hints-minimal");
+    let hint = if Line::raw(full).width() <= usize::from(area.width) {
+        full
+    } else if Line::raw(compact).width() <= usize::from(area.width) {
+        compact
+    } else {
+        minimal
+    };
+    frame.render_widget(Paragraph::new(hint).style(Style::new().fg(VIOLET_LIGHT).bg(BAR)), area);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
@@ -1115,23 +1136,9 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
         .filter(|id| app.friends.get(*id).is_some_and(|f| f.online))
         .count();
     let tabs = [
-        (
-            Tab::Radar,
-            if radar_count > 0 {
-                format!("{} {radar_count}", tr!("tui-tab-radar"))
-            } else {
-                tr!("tui-tab-radar").to_owned()
-            },
-        ),
-        (
-            Tab::Friends,
-            if online_friends > 0 {
-                format!("{} {online_friends}", tr!("tui-tab-friends"))
-            } else {
-                tr!("tui-tab-friends").to_owned()
-            },
-        ),
-        (Tab::Go, tr!("tui-tab-go").to_owned()),
+        (Tab::Radar, Cmd::Radar, radar_count),
+        (Tab::Friends, Cmd::Friends, online_friends),
+        (Tab::Go, Cmd::Go, 0),
     ];
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -1141,18 +1148,41 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let key = |k: &'static str| (app.config.keys == Keymap::Vim).then_some(k);
+    let buttons: Vec<(Option<&str>, &str, Target)> = if app.tab == Tab::Go {
+        vec![
+            (key("↵"), tr!("tui-action-open"), Target::Open),
+            (key("w"), "/walk", Target::Act(PersonAct::Walk)),
+            (key("Esc"), "/stop", Target::Cmd(Cmd::Stop)),
+            (key("A"), "/ao", Target::Ao("")),
+            (key("S"), "/ao sits", Target::Ao("sits")),
+            (key("C"), "/ao cycle", Target::Ao("cycle")),
+            (key("N"), "/ao prev", Target::Ao("prev")),
+            (key("n"), "/ao next", Target::Ao("next")),
+        ]
+    } else {
+        vec![
+            (key("w"), "/walk", Target::Act(PersonAct::Walk)),
+            (key("p"), "/who", Target::Act(PersonAct::Inspect)),
+            (key("m"), "/im", Target::Act(PersonAct::Im)),
+            (key("$"), "/pay", Target::Act(PersonAct::Pay)),
+            (key("t"), "/tpoffer", Target::Act(PersonAct::OfferTp)),
+            (key("T"), "/tprequest", Target::Act(PersonAct::RequestTp)),
+        ]
+    };
+    let button_width = inset_horizontal(inner, 1).width;
+    let action_height = button_rows(button_width, &buttons).saturating_add(2);
     let [tab_area, rule_area, content, actions_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(5),
+        Constraint::Length(action_height),
     ])
     .areas(inner);
 
     let mut x = tab_area.x.saturating_add(1);
     let mut tab_spans = vec![Span::raw(" ")];
-    let mut active_span = None;
-    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+    for (idx, (tab, cmd, count)) in tabs.into_iter().enumerate() {
         if idx > 0 {
             tab_spans.push(Span::raw(" "));
             x = x.saturating_add(1);
@@ -1165,46 +1195,25 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
         } else {
             Style::new().fg(MUTED)
         };
-        let text = format!(" {label} ");
-        let width = Span::raw(&text).width() as u16;
+        let label = if count > 0 {
+            format!("{} {count} ", commands::spec(cmd).name)
+        } else {
+            format!("{} ", commands::spec(cmd).name)
+        };
+        let width = Span::raw(&label).width() as u16 + 2;
         let avail = tab_area.right().saturating_sub(x);
         if avail > 0 {
             let rect = Rect::new(x, tab_area.y, width.min(avail), tab_area.height);
             mouse.add(rect, Target::Tab(tab));
-            if active {
-                active_span = Some((x.saturating_sub(tab_area.x), rect.width));
-            }
         }
         x = x.saturating_add(width);
-        tab_spans.push(Span::styled(text, style));
+        tab_spans.push(Span::styled(" ", style));
+        tab_spans.push(Span::styled("/", style.fg(if active && focused { VIOLET_PALE } else { MUTED_DIM })));
+        tab_spans.push(Span::styled(label, style));
     }
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
 
-    // Subtle divider under tabs, accented under the active tab.
-    if rule_area.width > 0 && rule_area.height > 0 {
-        let mut rule_spans = Vec::new();
-        let total = usize::from(rule_area.width);
-        if let Some((start, len)) = active_span {
-            let start = usize::from(start).min(total);
-            let len = usize::from(len).min(total.saturating_sub(start));
-            let after = total.saturating_sub(start + len);
-            if start > 0 {
-                rule_spans.push(Span::styled("─".repeat(start), Style::new().fg(BORDER)));
-            }
-            if len > 0 {
-                rule_spans.push(Span::styled(
-                    "━".repeat(len),
-                    Style::new().fg(if focused { VIOLET } else { VIOLET_LIGHT }),
-                ));
-            }
-            if after > 0 {
-                rule_spans.push(Span::styled("─".repeat(after), Style::new().fg(BORDER)));
-            }
-        } else {
-            rule_spans.push(Span::styled("─".repeat(total), Style::new().fg(BORDER)));
-        }
-        frame.render_widget(Paragraph::new(Line::from(rule_spans)), rule_area);
-    }
+    draw_rule(frame, rule_area, BORDER);
 
     let inner = inset_horizontal(content, 1);
     let rows = app.rows();
@@ -1248,33 +1257,42 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) 
     let top = u16::try_from(top).unwrap_or(u16::MAX);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((top, 0)), inner);
 
-    let [act_rule, act_body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(actions_area);
+    let [act_rule, act_hint, act_body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(actions_area);
     draw_rule(frame, act_rule, BORDER);
-    // Only the vim keymap has keys to show on the buttons.
-    let key = |k: &'static str| (app.config.keys == Keymap::Vim).then_some(k);
-    let buttons: Vec<(Option<&str>, &str, Target)> = if app.tab == Tab::Go {
-        vec![
-            (key("↵"), tr!("tui-action-open"), Target::Open),
-            (key("w"), tr!("tui-action-walk"), Target::Act(PersonAct::Walk)),
-            (key("Esc"), tr!("tui-walk-stop"), Target::Cmd(Cmd::Stop)),
-            (key("A"), tr!("tui-kind-ao"), Target::Ao("")),
-            (key("S"), tr!("tui-ao-sits"), Target::Ao("sits")),
-            (key("C"), tr!("ao-cycle"), Target::Ao("cycle")),
-            (key("N"), tr!("tui-ao-previous"), Target::Ao("prev")),
-            (key("n"), tr!("tui-ao-next"), Target::Ao("next")),
-        ]
+    let hint = if !focused {
+        tr!("tui-sidebar-focus-hint")
+    } else if app.config.keys == Keymap::Vim {
+        tr!("tui-sidebar-vim-hint")
+    } else if matches!(pick, Some(Row::Avatar(_) | Row::Friend(_) | Row::Person(_))) {
+        tr!("tui-sidebar-person-hint")
     } else {
-        vec![
-            (key("↵"), tr!("tui-action-open"), Target::Open),
-            (key("w"), tr!("tui-action-walk"), Target::Act(PersonAct::Walk)),
-            (key("p"), tr!("tui-tab-inspect"), Target::Act(PersonAct::Inspect)),
-            (key("m"), tr!("tui-action-im"), Target::Act(PersonAct::Im)),
-            (key("$"), tr!("tui-action-pay"), Target::Act(PersonAct::Pay)),
-            (key("t"), tr!("tui-action-offer"), Target::Act(PersonAct::OfferTp)),
-            (key("T"), tr!("tui-action-request"), Target::Act(PersonAct::RequestTp)),
-        ]
+        tr!("tui-sidebar-row-hint")
     };
+    frame.render_widget(Paragraph::new(hint).style(Style::new().fg(VIOLET_LIGHT)), act_hint);
     draw_buttons(frame, inset_horizontal(act_body, 1), mouse, focused, &buttons);
+}
+
+fn button_rows(width: u16, buttons: &[(Option<&str>, &str, Target)]) -> u16 {
+    if width == 0 || buttons.is_empty() {
+        return 0;
+    }
+    let mut x = 0u16;
+    let mut rows = 1u16;
+    for (hint, label, _) in buttons {
+        let w = button_width(*hint, label);
+        if x > 0 && x.saturating_add(w) > width {
+            rows = rows.saturating_add(1);
+            x = 0;
+        }
+        x = x.saturating_add(w).saturating_add(2);
+    }
+    rows
+}
+
+fn button_width(hint: Option<&str>, label: &str) -> u16 {
+    let width = Span::raw(label).width() + hint.map_or(2, |hint| Span::raw(hint).width() + 3);
+    u16::try_from(width).unwrap_or(u16::MAX)
 }
 
 fn draw_buttons(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: bool, buttons: &[(Option<&str>, &str, Target)]) {
@@ -1295,7 +1313,7 @@ fn draw_buttons(frame: &mut Frame, area: Rect, mouse: &mut MouseMap, active: boo
             ],
             None => vec![Span::styled(format!(" {label} "), Style::new().fg(label_fg).bg(RAISED))],
         };
-        let w = Line::from(spans.clone()).width() as u16;
+        let w = button_width(*hint, label);
         if x > area.x && x.saturating_add(w) > area.right() {
             y = y.saturating_add(1);
             x = area.x;
@@ -2643,6 +2661,147 @@ mod tests {
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn tui_navigation_hints_follow_focus_and_work_without_the_chat_rail() {
+        let now = Instant::now();
+        let mut app = app();
+        let friend = uuid::Uuid::from_u128(77);
+        app.friends.form(friend);
+        app.world.set_legacy_name(friend, "Bob", "Resident");
+        app.sidebar = true;
+        app.tab = Tab::Friends;
+        app.input = "a draft".into();
+        let unfocused = screen(80, 24, &app);
+        assert!(unfocused.contains("F5/F6") && unfocused.contains("F3"), "{unfocused}");
+        assert!(
+            unfocused.contains("/radar") && unfocused.contains("/friends") && unfocused.contains("/go"),
+            "{unfocused}"
+        );
+        assert!(unfocused.contains(tr!("tui-sidebar-focus-hint")), "{unfocused}");
+
+        app.on_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), now);
+        let focused = screen(80, 24, &app);
+        assert!(focused.contains("Enter actions"), "{focused}");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+        assert!(matches!(app.overlay, Overlay::Actions { target, .. } if target == friend));
+        let menu = screen(80, 24, &app);
+        assert!(
+            menu.contains(tr!("tui-action-walk")) && menu.contains(tr!("tui-tab-inspect")),
+            "{menu}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), now);
+        assert_eq!(app.current, 1);
+        assert_eq!(app.input, "a draft");
+
+        let mut vim = App::new(&crate::login::offline(), crate::config::Config::default(), false, now);
+        vim.config.keys = Keymap::Vim;
+        vim.show_tab(Tab::Friends);
+        let text = screen(80, 24, &vim);
+        assert!(text.contains("Enter open") && !text.contains("Enter actions"), "{text}");
+        let narrow = screen(30, 12, &app);
+        assert!(narrow.contains("F5/F6"), "{narrow}");
+    }
+
+    #[test]
+    fn tui_sidebar_commands_remain_clickable_in_both_keymaps() {
+        let now = Instant::now();
+        for keys in [Keymap::Chat, Keymap::Vim] {
+            let mut app = app();
+            app.config.keys = keys;
+            let friend = uuid::Uuid::from_u128(77);
+            app.friends.form(friend);
+            app.world.set_legacy_name(friend, "Bob", "Resident");
+            app.show_tab(Tab::Friends);
+            let mut mouse = MouseMap::default();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test backend");
+            terminal.draw(|frame| draw_with_mouse(frame, &app, &mut mouse)).expect("draw");
+            let buffer = terminal.backend().buffer();
+            for tab in [Tab::Radar, Tab::Friends, Tab::Go] {
+                let rect = mouse.targets.iter().find(|(_, target)| *target == Target::Tab(tab)).expect("tab").0;
+                let slash = &buffer[(rect.x + 1, rect.y)];
+                let name = &buffer[(rect.x + 2, rect.y)];
+                assert_eq!(slash.symbol(), "/");
+                assert_ne!(slash.fg, name.fg);
+            }
+            let out = screen(80, 24, &app);
+            for label in [
+                "/radar",
+                "/friends",
+                "/go",
+                "/walk",
+                "/who",
+                "/im",
+                "/pay",
+                "/tpoffer",
+                "/tprequest",
+            ] {
+                assert!(out.contains(label), "{label}: {out}");
+            }
+            mouse_event(
+                &mut mouse,
+                &mut app,
+                Target::Act(PersonAct::Inspect),
+                MouseEventKind::Down(MouseButton::Left),
+                now,
+            );
+            assert!(matches!(app.overlay, Overlay::Inspect { .. }));
+            assert_eq!(app.inspect, Some(friend));
+            app.overlay = Overlay::None;
+            render_mouse(&app, &mut mouse, 80, 24);
+            mouse_event(
+                &mut mouse,
+                &mut app,
+                Target::Tab(Tab::Go),
+                MouseEventKind::Down(MouseButton::Left),
+                now,
+            );
+            let out = screen(80, 24, &app);
+            for label in ["/walk", "/stop", "/ao", "/ao sits", "/ao cycle", "/ao prev", "/ao next"] {
+                assert!(out.contains(label), "{label}: {out}");
+            }
+            render_mouse(&app, &mut mouse, 80, 24);
+            for arg in ["", "sits", "cycle", "prev", "next"] {
+                assert!(mouse.targets.iter().any(|(_, target)| *target == Target::Ao(arg)), "{arg}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn tui_sidebar_divider_and_buttons_fit_the_bottom_of_the_list() {
+        for keys in [Keymap::Chat, Keymap::Vim] {
+            for tab in [Tab::Friends, Tab::Go] {
+                for (width, height) in [(80, 24), (120, 40)] {
+                    let mut app = app();
+                    app.config.keys = keys;
+                    app.sidebar = true;
+                    app.tab = tab;
+                    let mut mouse = MouseMap::default();
+                    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("test backend");
+                    terminal.draw(|frame| draw_with_mouse(frame, &app, &mut mouse)).expect("draw");
+                    let sidebar = mouse.targets.iter().find(|(_, t)| *t == Target::Sidebar).expect("sidebar").0;
+                    let last = if tab == Tab::Go {
+                        Target::Ao("next")
+                    } else {
+                        Target::Act(PersonAct::RequestTp)
+                    };
+                    let button = mouse.targets.iter().find(|(_, t)| *t == last).expect("last button").0;
+                    assert_eq!(button.bottom(), sidebar.bottom());
+                    let buffer = terminal.backend().buffer();
+                    let hint = tr!("tui-sidebar-focus-hint");
+                    let hint_y = (sidebar.y..sidebar.bottom())
+                        .find(|&y| {
+                            let line: String = (sidebar.x..sidebar.right()).map(|x| buffer[(x, y)].symbol()).collect();
+                            line.contains(hint)
+                        })
+                        .expect("focus hint");
+                    assert!(hint_y > sidebar.y);
+                    assert_eq!(buffer[(sidebar.x + 1, hint_y - 1)].symbol(), "─");
+                }
+            }
+        }
     }
 
     #[test]
