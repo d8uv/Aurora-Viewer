@@ -44,9 +44,14 @@ pub(crate) mod mutes;
 pub(crate) mod save_retry;
 
 pub(crate) mod disk_io {
+    #[derive(Debug, PartialEq, Eq)]
     pub enum Origin {
         Logs,
         Other,
+        Textures,
+        Meshes,
+        Objects,
+        Inventory,
     }
 
     pub fn read(_: Origin, _: usize) {}
@@ -55,6 +60,9 @@ pub(crate) mod disk_io {
 
 #[allow(dead_code)]
 pub(crate) mod settings {
+    pub fn config_dir() -> std::path::PathBuf {
+        crate::desktop_paths::default_config_root()
+    }
     #[derive(Clone, Copy)]
     pub enum GridChoice {
         SecondLife,

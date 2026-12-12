@@ -2996,6 +2996,9 @@ impl App {
     // ---- clock -----------------------------------------------------------
 
     pub fn tick(&mut self, now: Instant) {
+        if self.inv.poll_cache() {
+            self.after_inventory(now);
+        }
         self.update_walk(now);
         while self.paced.front().is_some_and(|(t, _)| *t <= now) {
             if let Some((_, cmd)) = self.paced.pop_front() {

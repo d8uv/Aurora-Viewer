@@ -720,9 +720,11 @@ dependencies = [
 name = "aurora-tui"
 version = "0.2.0"
 dependencies = [
+ "aurora-assets",
  "aurora-i18n",
  "aurora-llsd",
  "aurora-net",
+ "aurora-updater",
  "aurora-version",
  "chrono",
  "chrono-tz",

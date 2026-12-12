@@ -261,8 +261,11 @@ tui-cmd-sidebar-args = [on|off]
 tui-cmd-paths = Affiche les emplacements de la configuration, des données, du cache et des conversations
 tui-path-global-config = Configuration commune : { $path }
 tui-path-profile-config = Configuration du profil : { $path }
-tui-path-data = Données du profil : { $path }
-tui-path-cache = Dossier de cache (réservé ; les ressources du monde ne sont pas mises en cache) : { $path }
+tui-path-state = État du profil : { $path }
+tui-path-cache-directory = Stockage du cache d’inventaire : { $path }
+tui-path-inventory-cache = Instantané de l’inventaire : { $path }
+tui-path-inventory-cache-offline = Le cache d’inventaire est inactif dans l’aperçu hors ligne.
+tui-path-instance-lock = Verrou de l’instance : { $path }
 tui-path-diagnostic-log = Journal technique (pas les conversations) : { $path }
 tui-path-chat-logs = Conversations enregistrées : { $path }
 tui-path-chat-logs-disabled = Enregistrement des conversations désactivé. Ajoutez save_chat_logs = true dans config.toml pour l’activer.

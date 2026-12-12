@@ -261,8 +261,11 @@ tui-cmd-sidebar-args = [on|off]
 tui-cmd-paths = Show the configuration, data, cache and chat-log locations
 tui-path-global-config = Shared configuration: { $path }
 tui-path-profile-config = Profile configuration: { $path }
-tui-path-data = Profile data: { $path }
-tui-path-cache = Cache folder (reserved; world assets are not cached): { $path }
+tui-path-state = Profile state: { $path }
+tui-path-cache-directory = Inventory cache store: { $path }
+tui-path-inventory-cache = Inventory snapshot: { $path }
+tui-path-inventory-cache-offline = Inventory caching is inactive in the offline preview.
+tui-path-instance-lock = Instance lock: { $path }
 tui-path-diagnostic-log = Diagnostic log (not chat): { $path }
 tui-path-chat-logs = Chat transcripts: { $path }
 tui-path-chat-logs-disabled = Chat logging is off. Set save_chat_logs = true in config.toml to enable it.

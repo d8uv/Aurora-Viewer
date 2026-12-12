@@ -19,6 +19,11 @@ Project. Second Life® is a trademark of Linden Research, Inc.
 
 ## Code derived from the Second Life viewer, Firestorm and Alchemy
 
+Aurora Chat's inventory-cache adapter (`crates/aurora-tui/src/inventory/cache.rs`)
+reuses the desktop inventory codec and natural ordering. Its source notices
+are retained in that file and in the included upstream modules; the desktop
+cache, key management and atomic-file sources are included without modification.
+
 Many parts of this program are Rust ports of the Second Life viewer
 (Copyright © Linden Research, Inc.), of the Firestorm viewer
 (Copyright © The Phoenix Firestorm Project, Inc.) and of the Alchemy viewer

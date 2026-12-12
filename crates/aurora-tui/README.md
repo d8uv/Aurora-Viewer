@@ -254,6 +254,11 @@ rewritten.
 Named profiles also create a commented global configuration on first use,
 without replacing an existing file. An explicit `--profile DIR` stays
 self-contained and does not create a global configuration.
+Named profile overrides live in
+`~/.config/aurora-tui/profiles/<profile>/{config,macros}.toml`. On first use
+of this layout, missing files are copied from the old
+`~/.local/share/aurora-tui/<profile>/` directory. Originals are retained,
+and an existing destination always wins.
 
 `keyword_alerts = "auto"` alerts on your names as before; `"off"` disables keyword
 alerts. A comma-separated list replaces automatic name matching and matches
@@ -290,24 +295,30 @@ heal = "/3 heal"
 ## Many instances on one machine
 
 Like desktop Aurora, paths come from the platform's standard-directory
-API. On Linux they respect `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
-`XDG_CACHE_HOME`; the defaults are:
+API. Existing desktop conventions take precedence: diagnostic logs share
+its logs directory, and inventory caching reuses its sealed cache store.
+New TUI-specific configuration, state and runtime locks follow XDG.
+Linux paths respect `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+`XDG_CACHE_HOME` and `XDG_RUNTIME_DIR`; the defaults are:
 
 | Files | Default location |
 |---|---|
 | Shared configuration and macros | `~/.config/aurora-tui/` |
-| Profile configuration, diagnostic logs and instance lock | `~/.local/share/aurora-tui/<profile>/` |
-| Cache folder (reserved) | `~/.cache/aurora-tui/<profile>/` |
+| Profile configuration and macros | `~/.config/aurora-tui/profiles/<profile>/` |
+| Diagnostic log | `~/.local/share/auroraviewer/logs/aurora-tui-<profile>.log` |
+| TUI state and SSH runtime fallback | `~/.local/state/aurora-tui/` |
+| Instance lock | `$XDG_RUNTIME_DIR/aurora-tui/` when safe and available |
+| Inventory metadata cache | `~/.cache/auroraviewer/store/inventory/` |
 | Conversation transcripts | `~/.config/auroraviewer/accounts/<account-id>/chat_logs/<grid>/` |
 
-`~/.local/cache` is not a standard Linux cache location. Aurora Chat does
-not download/cache world geometry, textures or audio, and currently keeps
-its inventory model in memory, so an empty cache folder is normal.
-Existing local files are not moved or deleted. A second
+Desktop Aurora's custom cache location is also respected. `/paths` reports
+the exact locations, including a runtime fallback when SSH has no usable
+`XDG_RUNTIME_DIR`. `~/.local/cache` is not a standard Linux cache location.
+Existing local files are not deleted. A second
 instance of the same profile is refused. Opt-in conversation transcripts and
 Chat Service archives deliberately share desktop Aurora's per-account files;
-other profile data stays isolated. The desktop viewer's single-instance D-Bus name, `auroraviewer://`
-link handler and `~/.local/share/auroraviewer` folders are never touched, so
+other profile data stays isolated. The desktop viewer's single-instance D-Bus name and `auroraviewer://`
+link handler are never registered, so
 twelve clients start independently of each other and of a running desktop
 viewer.
 
@@ -323,7 +334,26 @@ Profile `macros.toml`, if present, overrides matching global macros.
 `--profile NAME` or `--profile DIR` can reopen a profile using its configured
 account without `-a`; named profiles and explicit folders still work.
 Earlier alpha folders such as `jane_doe` are not moved or deleted automatically;
-use `--profile jane_doe` to retain their paths.
+use `--profile jane_doe` to select that profile and copy its existing overrides.
+An explicit `--profile DIR` remains portable: configuration, logs and its
+lock stay in `DIR`, with its cache under `DIR/cache/store/`.
+
+### Inventory cache
+
+Fetched inventory metadata is saved on clean exit and checked against the
+next login's authoritative folder skeleton. Matching folders need no fetch;
+changed folders and missing/corrupt caches are fetched normally. Reads,
+encoding and writes run off the UI thread, and live server replies take
+precedence over cached entries. Nothing is fetched just to fill the cache.
+
+The cache uses desktop Aurora's binary LLSD encoder/decoder, sealed-file
+implementation, installation key, keyed filenames and atomic writes.
+An existing desktop inventory snapshot can seed the TUI. TUI snapshots use
+their own `.tui.inv` suffix, isolated by account and grid: its partially
+loaded inventory must not overwrite the desktop's more complete snapshot
+when both clients run. Deleting the cache is harmless. No textures, meshes,
+audio or other asset contents are cached, and offline preview never opens
+the cache or the credential store.
 
 [`zellij-layout.kdl`](zellij-layout.kdl) opens one tab per avatar:
 

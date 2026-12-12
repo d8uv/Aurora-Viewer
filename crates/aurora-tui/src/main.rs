@@ -106,6 +106,13 @@ fn run() -> io::Result<()> {
         chat_log::login_clock(&login.raw);
     }
     let mut app = App::new(&login, config, rlva, now);
+    let cache_root = if args.profile_dir.is_some() {
+        profile.cache.join("store")
+    } else {
+        aurora_tui::inventory::Inventory::cache_root()
+    };
+    let agent = app.agent();
+    let inventory_cache = (!args.offline).then(|| app.inv.start_cache(&cache_root, agent, &grid));
     let chat_log = if app.config.chat_log {
         let accounts = chat_log::desktop_accounts();
         let selected = app.config.chat_log_location.as_deref().map(std::path::Path::new);
@@ -132,12 +139,17 @@ fn run() -> io::Result<()> {
         ),
         tr!(
             "tui-path-profile-config",
-            path = profile.data.join("config.toml").display().to_string()
+            path = profile.preferences.join("config.toml").display().to_string()
         ),
-        tr!("tui-path-data", path = profile.data.display().to_string()),
-        tr!("tui-path-cache", path = profile.cache.display().to_string()),
+        tr!("tui-path-state", path = profile.data.display().to_string()),
+        tr!("tui-path-cache-directory", path = cache_root.display().to_string()),
+        tr!("tui-path-instance-lock", path = profile.lock_path.display().to_string()),
         tr!("tui-path-diagnostic-log", path = profile.log_path().display().to_string()),
     ];
+    app.storage_paths.push(match inventory_cache {
+        Some(path) => tr!("tui-path-inventory-cache", path = path.display().to_string()),
+        None => tr!("tui-path-inventory-cache-offline").to_owned(),
+    });
     let transcript_path = match &chat_log {
         Some(writer) => tr!("tui-path-chat-logs", path = writer.directory.display().to_string()),
         None => tr!("tui-path-chat-logs-disabled").to_owned(),
@@ -156,10 +168,16 @@ fn run() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)
         .and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref(), log_errors, log_loaded, log_requests));
+    let inventory_saved = std::mem::take(&mut app.inv).save_cache();
     let paste_result = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     let restore_result = ratatui::try_restore();
     app.chat_log = None;
     let log_result = chat_log.map_or(Ok(()), chat_log::Writer::finish);
+    if let Some(saved) = inventory_saved
+        && saved.recv_timeout(Duration::from_secs(5)).is_err()
+    {
+        log::warn!("inventory cache save did not finish before exit");
+    }
     let errors: Vec<_> = [result, paste_result, restore_result, log_result]
         .into_iter()
         .filter_map(Result::err)

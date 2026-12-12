@@ -62,4 +62,66 @@ fn main() {
         format!("{header}\n\n{options}\n{default}\nimpl AvatarName {{\n{complete}\n{display}\n{stem}\n}}\n"),
     )
     .expect("write upstream name formatter adapter");
+
+    let inventory = root.join("../aurora-viewer/src/world/inventory.rs");
+    println!("cargo:rerun-if-changed={}", inventory.display());
+    let inventory = fs::read_to_string(inventory).expect("read upstream inventory cache");
+    let function = |signature: &str| {
+        let start = inventory.find(signature).expect("upstream inventory cache helper");
+        let rest = &inventory[start..];
+        &rest[..rest.find("\n}").expect("upstream cache helper end") + 2]
+    };
+    let version = inventory
+        .lines()
+        .find(|line| line.starts_with("const CACHE_VERSION:"))
+        .expect("cache version");
+    let types = &inventory[inventory.find("struct CachedFolder {").expect("cached folder")
+        ..inventory.find("/// The document of the cache file").expect("cache encoder")];
+    let writer = function("fn write_cache<");
+    let calling_card = function("fn calling_card_target(");
+    let reader = function("fn read_cache_with_timeout(");
+    let decoder = &reader[reader.find("    let (doc, _)").expect("cache document decoder")..];
+    let decoder = decoder.replace("crate::natural_order::", "natural_order::");
+    let header = inventory.split("\n//!").next().expect("inventory copyright header");
+    fs::write(
+        out.join("desktop_inventory_cache.rs"),
+        format!("{header}\n\n{version}\n{types}\n{writer}\n{calling_card}\nfn decode_cache(bytes: Vec<u8>) -> Option<CachedInventory> {{\n{decoder}\n"),
+    )
+    .expect("write upstream inventory cache adapter");
+
+    let mut paths = String::new();
+    for (source, signature, output) in [
+        ("settings.rs", "pub(crate) fn default_config_root()", false),
+        ("settings.rs", "pub(crate) fn default_cache_root()", false),
+        ("logging.rs", "pub fn logs_dir()", false),
+        ("cache_location.rs", "pub fn root_for(", false),
+        ("settings.rs", "    pub fn saved_text(", true),
+    ] {
+        let file = root.join("../aurora-viewer/src").join(source);
+        println!("cargo:rerun-if-changed={}", file.display());
+        let text = fs::read_to_string(file).expect("upstream storage paths");
+        let start = text.find(signature).expect("upstream path helper");
+        let rest = &text[start..];
+        let end_marker = if output { "\n    }" } else { "\n}" };
+        let end = rest.find(end_marker).expect("path helper end") + end_marker.len();
+        if output {
+            fs::write(
+                out.join("desktop_cache_choice.rs"),
+                format!("impl Settings {{\n{}\n}}\n", &rest[..end]),
+            )
+            .expect("cache choice helper");
+        } else {
+            paths.push_str(&rest[..end]);
+            paths.push('\n');
+        }
+        if source == "cache_location.rs" {
+            paths.push_str(
+                text.lines()
+                    .find(|line| line.starts_with("pub const ROOT_NAME:"))
+                    .expect("cache root name"),
+            );
+            paths.push('\n');
+        }
+    }
+    fs::write(out.join("desktop_paths.rs"), paths).expect("upstream storage path adapter");
 }

@@ -249,8 +249,11 @@ tui-cmd-sidebar-args = [on|off]
 tui-cmd-paths = 設定、データ、キャッシュ、チャットログの保存先を表示
 tui-path-global-config = 共通設定：{ $path }
 tui-path-profile-config = プロフィールの設定：{ $path }
-tui-path-data = プロフィールのデータ：{ $path }
-tui-path-cache = キャッシュフォルダー（予約済み。ワールドのアセットはキャッシュしません）：{ $path }
+tui-path-state = プロフィールの状態：{ $path }
+tui-path-cache-directory = インベントリキャッシュの保存先：{ $path }
+tui-path-inventory-cache = インベントリのスナップショット：{ $path }
+tui-path-inventory-cache-offline = オフラインプレビューではインベントリをキャッシュしません。
+tui-path-instance-lock = インスタンスのロック：{ $path }
 tui-path-diagnostic-log = 診断ログ（会話とは別）：{ $path }
 tui-path-chat-logs = 会話の保存先：{ $path }
 tui-path-chat-logs-disabled = 会話の保存は無効です。有効にするには config.toml に save_chat_logs = true を設定してください。

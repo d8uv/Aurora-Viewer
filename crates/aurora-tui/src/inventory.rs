@@ -1,7 +1,9 @@
 //! The part of the agent's inventory the sidekick needs: the folder tree of
 //! the login skeleton, and the contents of the folders it actually opens
-//! (Current Outfit, My Outfits, the AO, landmarks, notecards). Nothing is
-//! cached on disk: twelve instances keep twelve small trees in memory.
+//! (Current Outfit, My Outfits, the AO, landmarks, notecards). Fetched metadata
+//! is cached with desktop Aurora's serialization and skeleton-version checks.
+
+mod cache;
 
 use aurora_net::inventory::{FolderContents, InvFolder, InvItem};
 use std::collections::{HashMap, HashSet};
@@ -31,6 +33,8 @@ pub struct Inventory {
     pub pending: HashSet<Uuid>,
     /// Failed reads wait for a new region's capabilities or a reconnect.
     pub failed: HashSet<Uuid>,
+    cache: Option<cache::Pending>,
+    held: HashSet<Uuid>,
 }
 
 impl Inventory {
@@ -73,8 +77,50 @@ impl Inventory {
 
     pub fn apply_folders(&mut self, folders: &[InvFolder]) {
         for f in folders {
+            if self.folders.get(&f.id).is_some_and(|old| old.version != f.version) {
+                self.loaded.remove(&f.id);
+            }
             self.folders.insert(f.id, f.clone());
         }
+    }
+
+    pub fn start_cache(&mut self, root: &std::path::Path, agent: Uuid, grid: &str) -> std::path::PathBuf {
+        let path = cache::path(root, agent, grid);
+        self.cache = Some(cache::load(path.clone(), crate::cache::path(root, "inventory", &agent, "inv")));
+        path
+    }
+
+    pub fn poll_cache(&mut self) -> bool {
+        let Some(pending) = &mut self.cache else { return false };
+        let Some(reader) = &pending.reader else { return false };
+        let cached = match reader.try_recv() {
+            Ok(cached) => cached,
+            Err(crossbeam_channel::TryRecvError::Empty) if pending.started.elapsed() < std::time::Duration::from_secs(10) => return false,
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                log::warn!("inventory cache read timed out; fetching from the server");
+                Vec::new()
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Vec::new(),
+        };
+        pending.reader = None;
+        let folders: usize = cached.into_iter().map(|cached| cache::apply(self, cached)).sum();
+        log::info!("inventory cache: {folders} folders restored");
+        true
+    }
+
+    pub fn save_cache(mut self) -> Option<crossbeam_channel::Receiver<()>> {
+        let pending = self.cache.take()?;
+        // A logout before the read completes must not replace a richer cache
+        // with the still-empty login skeleton.
+        if pending.reader.is_some() {
+            return None;
+        }
+
+        Some(cache::save(self, pending.path))
+    }
+
+    pub fn cache_root() -> std::path::PathBuf {
+        crate::desktop_paths::inventory_store()
     }
 
     pub fn find_typed(&self, type_default: i32) -> Option<Uuid> {
@@ -130,7 +176,13 @@ impl Inventory {
 
     /// Unloaded folders not already pending or failed; marks them asked.
     pub fn want(&mut self, ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
-        ids.into_iter()
+        if self.cache.as_ref().is_some_and(|cache| cache.reader.is_some()) {
+            self.held.extend(ids);
+            return Vec::new();
+        }
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .chain(ids)
             .filter(|id| !self.loaded.contains(id) && !self.failed.contains(id) && self.pending.insert(*id))
             .collect()
     }

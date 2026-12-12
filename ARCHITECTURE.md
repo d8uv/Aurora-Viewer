@@ -12,6 +12,21 @@ reject stale reads while live messages remain visible.
 The headless AO's cycle adapter lives in `aurora-tui/src/ao/cycle.rs`;
 the desktop AO sources are identical to upstream.
 
+`aurora-tui/src/profile.rs` keeps TUI-only profile overrides under the XDG
+configuration root and instance locks in a private runtime directory, with
+a stable private state-directory fallback for SSH. It copies missing legacy
+overrides without replacing either source or destination and coordinates with
+legacy locks. Diagnostic logs use desktop Aurora's logs directory and distinct
+profile filenames; explicit portable profiles retain their chosen directory.
+`aurora-tui/src/inventory/cache.rs` uses the desktop inventory cache encoder,
+decoder and calling-card normalization extracted by `build.rs`, and directly
+includes desktop natural ordering, sealed cache I/O and key management.
+Only inventory metadata is persisted; the graphics decoders stay disabled.
+Desktop snapshots seed version-matching folders, while TUI snapshots have
+separate account/grid keys and suffixes to avoid replacing complete desktop
+snapshots with partial trees. Workers read/save off the UI thread; pending
+cache reads hold folder requests, live data wins, and clean exit drains saves.
+
 `ui/toolbar/native_context.rs` scopes native toolbar widgets while their context
 menus render. The shared menu popup appends one final Customize interface entry
 inside that scope; ordinary world/window menus do not acquire it. A queued target

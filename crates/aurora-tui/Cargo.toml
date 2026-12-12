@@ -8,10 +8,12 @@ publish.workspace = true
 description = "Lightweight terminal Second Life sidekick viewer built on aurora-net"
 
 [dependencies]
+aurora-assets = { path = "../aurora-assets", default-features = false }
 aurora-i18n = { version = "0.1.0", path = "../aurora-i18n" }
 aurora-llsd = { version = "0.1.0", path = "../aurora-llsd" }
 aurora-net = { version = "0.1.0", path = "../aurora-net" }
 aurora-version = { version = "0.1.0", path = "../aurora-version" }
+aurora-updater = { path = "../aurora-updater" }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 chrono-tz = "0.10.4"
 crossbeam-channel = "0.5.17"
