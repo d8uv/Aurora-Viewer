@@ -1,8 +1,89 @@
 //! Terminal-only continuation formatting. Transport keeps its existing splitter.
 
 use aurora_net::message_split::MAX_MESSAGE_BYTES;
+use ratatui::text::Span;
+use std::ops::Range;
 
 const MARKER: &str = "...";
+
+/// Byte ranges of visual rows, keeping whitespace in the input unchanged.
+pub fn rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let width = width.max(1);
+    let mut result = Vec::new();
+    let mut start = 0;
+    loop {
+        let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+        let mut row_start = start;
+        while row_start < line_end {
+            let mut used = 0;
+            let mut end = row_start;
+            let mut word_break = None;
+            for (offset, ch) in text[row_start..line_end].char_indices() {
+                let i = row_start + offset;
+                let mut buf = [0; 4];
+                let w = Span::raw(&*ch.encode_utf8(&mut buf)).width();
+                if used + w > width && end > row_start {
+                    break;
+                }
+                used += w;
+                end = i + ch.len_utf8();
+                if ch.is_whitespace() {
+                    word_break = Some(end);
+                }
+                if used >= width {
+                    break;
+                }
+            }
+            if end < line_end
+                && let Some(boundary) = word_break.filter(|&b| b > row_start)
+            {
+                end = boundary;
+            }
+            result.push(row_start..end);
+            row_start = end;
+        }
+        if start == line_end {
+            result.push(start..start);
+        }
+        if line_end == text.len() {
+            if let Some(last) = result.last()
+                && last.start < last.end
+                && Span::raw(&text[last.clone()]).width() >= width
+            {
+                result.push(line_end..line_end);
+            }
+            break;
+        }
+        start = line_end + 1;
+    }
+    if result.is_empty() {
+        result.push(0..0);
+    }
+    result
+}
+
+pub fn cursor_row(rows: &[Range<usize>], cursor: usize) -> usize {
+    rows.iter()
+        .enumerate()
+        .find(|(i, row)| cursor < row.end || (cursor == row.end && rows.get(i + 1).is_none_or(|next| next.start != cursor)))
+        .map_or(rows.len() - 1, |(i, _)| i)
+}
+
+pub fn column(text: &str, start: usize, cursor: usize) -> usize {
+    Span::raw(&text[start..cursor]).width()
+}
+
+pub fn at_column(text: &str, row: &Range<usize>, column: usize) -> usize {
+    let mut x = 0;
+    for (offset, ch) in text[row.clone()].char_indices() {
+        let width = Span::raw(ch.to_string()).width();
+        if x + width > column {
+            return row.start + offset;
+        }
+        x += width;
+    }
+    row.end
+}
 
 /// Split a roleplay post with room for both continuation markers. ASCII
 /// sentence endings take priority over whitespace; an unbroken word uses a
@@ -57,6 +138,20 @@ pub fn parts_with(lead: &str, text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_input_wraps_words_without_losing_whitespace_or_unicode() {
+        let text = "one two three\n日本語";
+        let wrapped = rows(text, 7);
+        assert_eq!(
+            wrapped.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["one ", "two ", "three", "日本語"]
+        );
+        let row = cursor_row(&wrapped, "one two ".len());
+        assert_eq!(row, 2);
+        assert_eq!(at_column(text, &wrapped[3], 3), "one two three\n日".len());
+        assert_eq!(rows("", 1).first(), Some(&(0..0)));
+    }
 
     fn restore(parts: &[String]) -> String {
         parts

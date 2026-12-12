@@ -1,5 +1,15 @@
 # Aurora Viewer architecture
 
+`aurora-tui/src/chat_log.rs` adapts the desktop transcript logger, conversation
+index, Chat Service manager/storage/stitcher and history deduplication to the
+terminal's background worker and network event loop. `aurora-tui/build.rs`
+rebases the logger's child-module paths and extracts upstream's pure message
+and name formatters into Cargo's output directory; desktop sources remain
+unchanged. Logging is opt-in and shares desktop Aurora's per-account paths,
+including the independent Chat Service archive location. Restored IM history
+neither logs again nor raises unread alerts; generation and archive tokens
+reject stale reads while live messages remain visible.
+
 `ui/toolbar/native_context.rs` scopes native toolbar widgets while their context
 menus render. The shared menu popup appends one final Customize interface entry
 inside that scope; ordinary world/window menus do not acquire it. A queued target

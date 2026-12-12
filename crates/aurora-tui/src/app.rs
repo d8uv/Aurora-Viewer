@@ -21,6 +21,7 @@
 //! (ANIM_AGENT_AWAY and AGENT_CONTROL_AWAY).
 
 use crate::ao::Ao;
+use crate::chat_log;
 use crate::commands::{self, Cmd, Needs};
 use crate::composer;
 use crate::config::{Config, Keymap};
@@ -53,10 +54,10 @@ const PROPS_EVERY: Duration = Duration::from_secs(1);
 const PROPS_BATCH: usize = 8;
 /// People one can teleport in front of: shout range.
 const GO_RANGE: f64 = 100.0;
-const WALK_RANGE: f64 = 20.0;
+const WALK_RANGE: f64 = 100.0;
 const WALK_TICK: Duration = Duration::from_millis(100);
 const WALK_STALL: Duration = Duration::from_secs(3);
-const WALK_LIMIT: Duration = Duration::from_secs(30);
+const WALK_LIMIT: Duration = Duration::from_secs(120);
 /// A prompt does not open over a sentence being typed, nor right after a key.
 const PROMPT_QUIET: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
@@ -423,6 +424,16 @@ pub fn permission_names(questions: i32) -> String {
         .join(", ")
 }
 
+#[derive(Default)]
+struct ChatDraft {
+    input: String,
+    cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    history_draft: String,
+    menu: CommandMenu,
+}
+
 pub struct App {
     pub world: World,
     pub inv: Inventory,
@@ -444,10 +455,24 @@ pub struct App {
     pub input: String,
     /// Byte index into `input`, on a char boundary.
     pub cursor: usize,
+    pub composer_width: usize,
     history: Vec<String>,
     history_pos: Option<usize>,
     draft: String,
     pub menu: CommandMenu,
+    drafts: HashMap<BufferKind, ChatDraft>,
+    pub chat_log: Option<crossbeam_channel::Sender<chat_log::Job>>,
+    pending_logs: Vec<chat_log::Entry>,
+    log_stems: HashMap<BufferKind, String>,
+    log_generations: HashMap<BufferKind, u64>,
+    log_models: HashMap<BufferKind, Vec<chat_log::service::message::HistoryMessage>>,
+    log_histories: HashMap<BufferKind, chat_log::service::merge::History>,
+    log_names: HashMap<Uuid, world::AvatarName>,
+    log_region_ids: HashMap<aurora_net::RegionHandle, Uuid>,
+    log_region_caps: HashMap<aurora_net::RegionHandle, (String, String)>,
+    mutes: chat_log::mutes::MuteList,
+    next_log_generation: u64,
+    groups_loaded: bool,
     /// The system lines a command is writing right now, to repeat in the chat in front.
     echo: Option<Vec<String>>,
     pub pick: Option<Row>,
@@ -517,10 +542,24 @@ impl App {
             scroll: 0,
             input: String::new(),
             cursor: 0,
+            composer_width: 78,
             history: Vec::new(),
             history_pos: None,
             draft: String::new(),
             menu: CommandMenu::default(),
+            drafts: HashMap::new(),
+            chat_log: None,
+            pending_logs: Vec::new(),
+            log_stems: HashMap::new(),
+            log_generations: HashMap::new(),
+            log_models: HashMap::new(),
+            log_histories: HashMap::new(),
+            log_names: HashMap::new(),
+            log_region_ids: HashMap::new(),
+            log_region_caps: HashMap::new(),
+            mutes: Default::default(),
+            next_log_generation: 0,
+            groups_loaded: false,
             echo: None,
             pick: None,
             inspect: None,
@@ -560,6 +599,7 @@ impl App {
             handshake: false,
             my_names: Vec::new(),
         };
+        app.mutes.reset(app.agent());
         app.refresh_my_names();
         // The sidekick only needs the agent's own region: neighbours bring
         // objects and avatars nobody can see from a terminal.
@@ -614,12 +654,308 @@ impl App {
         self.answering(|app| app.system(tr!("tui-url-copy-failed", reason = reason)));
     }
 
+    pub fn chat_log_failed(&mut self) {
+        self.chat_log = None;
+        self.pending_logs.clear();
+        self.answering(|app| app.system(tr!("tui-chat-log-failed")));
+    }
+
     fn push_line(&mut self, buffer: usize, line: Line) {
+        self.push_line_with_original(buffer, line, None);
+    }
+
+    fn push_line_with_original(&mut self, buffer: usize, line: Line, original: Option<(String, String)>) {
+        let kind = self.world.buffers[buffer].kind;
+        let raw_text = original.as_ref().map(|(_, text)| text.clone());
+        let original = original.map(|(from, text)| {
+            let from = if !from.is_empty() && from != chat_log::format::SYSTEM_FROM {
+                line.speaker
+                    .and_then(|(id, _)| self.world.names.get(&id))
+                    .map(chat_log::avatar_names::transcript_name)
+                    .unwrap_or(from)
+            } else {
+                from
+            };
+            (
+                from,
+                chat_log::format::encode_mentions(&text, |id| {
+                    self.world
+                        .names
+                        .get(&id)
+                        .map(chat_log::avatar_names::transcript_name)
+                        .unwrap_or_else(|| self.world.chat_name(id))
+                }),
+            )
+        });
+        if matches!(kind, BufferKind::Im(_)) && self.chat_log.is_some() {
+            use chat_log::service::message::{HistoryMessage, TimeSource};
+            let now = chat_log::clock::grid_time(std::time::SystemTime::now())
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i32);
+            let text = original.as_ref().map_or_else(
+                || {
+                    if line.kind == LineKind::Emote {
+                        format!("/me{}{}", if line.text.starts_with('\'') { "" } else { " " }, line.text)
+                    } else {
+                        line.text.clone()
+                    }
+                },
+                |(_, text)| text.clone(),
+            );
+            let after_msg_id = (line.speaker.map(|(id, _)| id) == Some(self.agent())).then(|| {
+                let key = self
+                    .log_histories
+                    .get(&kind)
+                    .map(|history| history.latest_service_key())
+                    .unwrap_or_default();
+                if key == Default::default() {
+                    String::new()
+                } else {
+                    aurora_net::chat_service::format_time_uuid(&key)
+                }
+            });
+            let model = self.log_models.entry(kind).or_default();
+            model.insert(
+                0,
+                HistoryMessage {
+                    from: original.as_ref().map_or_else(|| line.who.clone(), |(from, _)| from.clone()),
+                    from_id: line.speaker.map(|(id, _)| id),
+                    original_text: Some(raw_text.unwrap_or_else(|| text.clone())),
+                    message: text,
+                    time: line.time.clone(),
+                    timestamp: Some(now),
+                    log_timestamp: Some(now),
+                    time_source: Some(TimeSource::Local),
+                    after_msg_id,
+                    ..Default::default()
+                },
+            );
+            model.truncate(world::MAX_LINES);
+        }
+        if kind != BufferKind::System
+            && (line.kind != LineKind::System || !line.who.is_empty() || original.is_some())
+            && self.chat_log.is_some()
+        {
+            if self.pending_logs.len() >= 8192 {
+                self.chat_log_failed();
+            } else {
+                self.pending_logs.push(chat_log::Entry {
+                    kind,
+                    stem: self.world.buffers[buffer].title.clone(),
+                    line: line.clone(),
+                    original,
+                    time: std::time::SystemTime::now(),
+                });
+                self.flush_pending_logs();
+            }
+        }
         let focused = buffer == self.current;
         if focused && self.scroll > 0 {
             self.scroll += 1;
         }
         self.world.buffers[buffer].push(line, focused);
+        self.dirty = true;
+    }
+
+    fn flush_pending_logs(&mut self) {
+        self.sync_log_buffers();
+        let Some(sender) = &self.chat_log else {
+            return;
+        };
+        let mut pending = Vec::new();
+        for mut entry in std::mem::take(&mut self.pending_logs) {
+            let stem = self.log_stems.get(&entry.kind).cloned().or_else(|| match entry.kind {
+                BufferKind::Im(id) => self
+                    .world
+                    .names
+                    .get(&id)
+                    .map(|name| name.transcript_stem())
+                    .filter(|name| !name.is_empty()),
+                BufferKind::Session(id) => self.groups.get(&id).map(|name| chat_log::names::group(name)),
+                _ => None,
+            });
+            if let Some(stem) = stem {
+                entry.stem = stem;
+                let _ = sender.send(chat_log::Job::Append(entry));
+            } else {
+                pending.push(entry);
+            }
+        }
+        self.pending_logs = pending;
+    }
+
+    pub fn sync_log_buffers(&mut self) {
+        let Some(sender) = &self.chat_log else {
+            return;
+        };
+        for (&id, name) in &self.world.names {
+            if self.log_names.get(&id) != Some(name) {
+                let _ = sender.send(chat_log::Job::Name { id, name: name.clone() });
+                self.log_names.insert(id, name.clone());
+            }
+        }
+        for buffer in &self.world.buffers {
+            if self.log_stems.contains_key(&buffer.kind) {
+                continue;
+            }
+            let stem = match buffer.kind {
+                BufferKind::Local => Some(chat_log::names::NEARBY.to_owned()),
+                BufferKind::Im(id) => self
+                    .world
+                    .names
+                    .get(&id)
+                    .map(|name| name.transcript_stem())
+                    .filter(|name| !name.trim().is_empty()),
+                BufferKind::Session(id) => self.groups.get(&id).map(|name| chat_log::names::group(name)).or_else(|| {
+                    (self.groups_loaded && !buffer.title.is_empty())
+                        .then(|| chat_log::names::conference_invited(&buffer.title, std::time::SystemTime::now(), &id))
+                }),
+                BufferKind::System => None,
+            };
+            if let Some(stem) = stem {
+                let (participant, session, conversation_kind, name) = match buffer.kind {
+                    BufferKind::Im(id) => (
+                        id,
+                        p2p_session(self.agent(), id),
+                        chat_log::conversations::Kind::Private,
+                        self.world
+                            .names
+                            .get(&id)
+                            .map(chat_log::avatar_names::transcript_name)
+                            .unwrap_or_else(|| self.world.chat_name(id)),
+                    ),
+                    BufferKind::Session(id) => (
+                        id,
+                        id,
+                        if self.groups.contains_key(&id) {
+                            chat_log::conversations::Kind::Group
+                        } else {
+                            chat_log::conversations::Kind::Conference
+                        },
+                        buffer.title.clone(),
+                    ),
+                    _ => (Uuid::nil(), Uuid::nil(), chat_log::conversations::Kind::Private, String::new()),
+                };
+                if !session.is_nil() {
+                    let _ = sender.send(chat_log::Job::Conversation(chat_log::conversations::Conversation {
+                        time: chat_log::conversations::now(),
+                        kind: conversation_kind,
+                        name,
+                        history_file: stem.clone(),
+                        session,
+                        participant,
+                        offline: false,
+                    }));
+                }
+                self.next_log_generation = self.next_log_generation.wrapping_add(1);
+                let generation = self.next_log_generation;
+                let _ = sender.send(chat_log::Job::Load {
+                    kind: buffer.kind,
+                    stem: stem.clone(),
+                    generation,
+                });
+                self.log_stems.insert(buffer.kind, stem);
+                self.log_generations.insert(buffer.kind, generation);
+            }
+        }
+    }
+
+    pub fn restore_chat_history(&mut self, loaded: chat_log::Loaded) {
+        if self.log_generations.get(&loaded.kind) != Some(&loaded.generation) {
+            return;
+        }
+        let Some(index) = self.world.find(loaded.kind) else {
+            return;
+        };
+        if let Some(history) = loaded.direct {
+            use chat_log::service::merge::replace_history;
+            let model = self.log_models.entry(loaded.kind).or_default();
+            let live: Vec<_> = model
+                .iter()
+                .filter(|m| !m.is_history)
+                .flat_map(|row| {
+                    let parts = if row.from_id == Some(self.world.agent) {
+                        aurora_net::message_split::message_parts(row.original_text.as_deref().unwrap_or(&row.message))
+                    } else {
+                        Vec::new()
+                    };
+                    if parts.len() <= 1 {
+                        return vec![row.clone()];
+                    }
+                    // Match every wire packet, but retain the single full-length live echo.
+                    parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, part)| {
+                            let mut capture = row.clone();
+                            if index > 0 {
+                                capture.message = part.to_owned();
+                            }
+                            capture.original_text = Some(part.to_owned());
+                            capture
+                        })
+                        .collect()
+                })
+                .collect();
+            let view = self.log_histories.entry(loaded.kind).or_default();
+            view.set_loaded(history);
+            let historical = view.compose(&[], &live, chat_log::chat_service::stitch::SESSION_LIMIT, true);
+            if !replace_history(model, &historical, true) {
+                return;
+            }
+            model.truncate(world::MAX_LINES);
+            let peer = match loaded.kind {
+                BufferKind::Im(id) => Some(id),
+                _ => None,
+            };
+            let agent = self.world.agent;
+            let lines = model
+                .iter()
+                .rev()
+                .map(|row| {
+                    let (who, body, system) = match chat_log::chat_service::offers::present(row, agent, peer) {
+                        Some(chat_log::chat_service::offers::Presented::Notice(text)) => {
+                            (chat_log::format::SYSTEM_FROM.to_owned(), text, true)
+                        }
+                        Some(chat_log::chat_service::offers::Presented::Line(text)) => (row.from.clone(), text, false),
+                        None => (row.from.clone(), row.message.clone(), row.from == chat_log::format::SYSTEM_FROM),
+                    };
+                    let (text, mut kind) = Self::emote_split(&body);
+                    if system {
+                        kind = LineKind::System;
+                    } else if row.from_id == Some(agent) && kind == LineKind::Say {
+                        kind = LineKind::Own;
+                    }
+                    Line {
+                        time: row.time.clone(),
+                        who,
+                        text,
+                        kind,
+                        speaker: row.from_id.filter(|id| !id.is_nil()).map(|id| (id, SpeakerFmt::Plain)),
+                        mention: false,
+                    }
+                })
+                .collect();
+            self.world.buffers[index].lines = lines;
+            self.dirty = true;
+            return;
+        }
+        let buffer = &mut self.world.buffers[index];
+        let room = world::MAX_LINES.saturating_sub(buffer.lines.len());
+        for item in loaded.entries.into_iter().rev().take(room) {
+            let (text, mut kind) = Self::emote_split(&item.text);
+            if item.is_system() {
+                kind = LineKind::System;
+            }
+            buffer.lines.push_front(Line {
+                time: item.stamp.rsplit(' ').next().unwrap_or_default().to_owned(),
+                who: item.from,
+                speaker: None,
+                text,
+                kind,
+                mention: false,
+            });
+        }
         self.dirty = true;
     }
 
@@ -880,7 +1216,7 @@ impl App {
             Action::Person(id) => self.open_actions(id, None),
             Action::Command(cmd) => match commands::spec(cmd).needs {
                 Needs::Nothing => self.run_command(cmd, "", now),
-                Needs::Input => self.compose(&format!("/{} ", commands::spec(cmd).name)),
+                Needs::Input => self.compose_if_empty(&format!("/{} ", commands::spec(cmd).name)),
             },
         }
     }
@@ -891,8 +1227,38 @@ impl App {
         if index >= self.world.buffers.len() {
             return;
         }
+        if let Some(sender) = &self.chat_log {
+            let session = match self.world.buffers[index].kind {
+                BufferKind::Im(id) => Some(p2p_session(self.agent(), id)),
+                BufferKind::Session(id) => Some(id),
+                _ => None,
+            };
+            if let Some(session) = session {
+                let _ = sender.send(chat_log::Job::Read(session));
+            }
+        }
         if index != self.current {
             self.stop_typing();
+            if let Some(buffer) = self.world.buffers.get(self.current) {
+                self.drafts.insert(
+                    buffer.kind,
+                    ChatDraft {
+                        input: std::mem::take(&mut self.input),
+                        cursor: self.cursor,
+                        history: std::mem::take(&mut self.history),
+                        history_pos: self.history_pos.take(),
+                        history_draft: std::mem::take(&mut self.draft),
+                        menu: std::mem::take(&mut self.menu),
+                    },
+                );
+            }
+            let draft = self.drafts.remove(&self.world.buffers[index].kind).unwrap_or_default();
+            self.input = draft.input;
+            self.cursor = draft.cursor;
+            self.history = draft.history;
+            self.history_pos = draft.history_pos;
+            self.draft = draft.history_draft;
+            self.menu = draft.menu;
         }
         self.current = index;
         self.scroll = 0;
@@ -968,7 +1334,20 @@ impl App {
             BufferKind::Im(_) => {}
         }
         self.stop_typing();
+        self.log_stems.remove(&kind);
+        self.log_generations.remove(&kind);
+        self.log_models.remove(&kind);
+        self.log_histories.remove(&kind);
+        if let (Some(sender), BufferKind::Im(id)) = (&self.chat_log, kind) {
+            let _ = sender.send(chat_log::Job::Close(id));
+        }
         self.world.buffers.remove(self.current);
+        self.input.clear();
+        self.cursor = 0;
+        self.history.clear();
+        self.history_pos = None;
+        self.draft.clear();
+        self.menu = CommandMenu::default();
         let next = self.current.min(self.world.buffers.len() - 1);
         self.current = usize::MAX;
         self.switch(next);
@@ -976,10 +1355,97 @@ impl App {
 
     // ---- network ---------------------------------------------------------
 
+    fn sync_chat_service_context(&self) {
+        let context = self.log_region_ids.get(&self.world.region).and_then(|&region_id| {
+            let (list_url, history_url) = self.log_region_caps.get(&self.world.region)?;
+            Some(chat_log::chat_service::Context {
+                region_id,
+                list_url: list_url.clone(),
+                history_url: history_url.clone(),
+            })
+        });
+        if let Some(sender) = &self.chat_log {
+            let _ = sender.send(chat_log::Job::Context(context));
+        }
+    }
+
+    fn transcript_system(&mut self, kind: BufferKind, text: String) {
+        if self.chat_log.is_none() {
+            return;
+        }
+        if let Some(index) = self.world.find(kind) {
+            let original = Some((chat_log::format::SYSTEM_FROM.to_owned(), text.clone()));
+            self.push_line_with_original(
+                index,
+                Self::line(chat_log::format::SYSTEM_FROM.to_owned(), text, LineKind::System, false),
+                original,
+            );
+            return;
+        }
+        if self.pending_logs.len() >= 8192 {
+            self.chat_log_failed();
+            return;
+        }
+        self.pending_logs.push(chat_log::Entry {
+            kind,
+            stem: String::new(),
+            line: Self::line(String::new(), text.clone(), LineKind::System, false),
+            original: Some((String::new(), text)),
+            time: std::time::SystemTime::now(),
+        });
+        self.flush_pending_logs();
+    }
+
+    fn server_system(&mut self, text: String) {
+        let original = Some((String::new(), text.clone()));
+        self.push_line_with_original(0, Self::line(String::new(), text, LineKind::System, false), original);
+    }
+
+    fn transcript_offer(&mut self, peer: Uuid, from: Uuid, dialog: u8, raw: &str, offline: bool, timestamp: u32) {
+        use chat_log::service::message::{HistoryMessage, TimeSource};
+        let row = HistoryMessage {
+            from_id: Some(from),
+            dialog: Some(i32::from(dialog)),
+            message: raw.to_owned(),
+            ..Default::default()
+        };
+        if let Some(chat_log::chat_service::offers::Presented::Notice(text)) =
+            chat_log::chat_service::offers::present(&row, self.agent(), Some(peer))
+        {
+            self.transcript_system(BufferKind::Im(peer), text);
+            let outgoing = from == self.agent();
+            let boundary = outgoing.then(|| {
+                self.log_histories
+                    .get(&BufferKind::Im(peer))
+                    .map(|view| view.latest_service_key())
+                    .filter(|key| *key != Default::default())
+                    .map(|key| aurora_net::chat_service::format_time_uuid(&key))
+                    .unwrap_or_default()
+            });
+            if let Some(row) = self.log_models.get_mut(&BufferKind::Im(peer)).and_then(|rows| rows.first_mut()) {
+                row.from_id = Some(from);
+                row.original_text = Some(raw.to_owned());
+                row.after_msg_id = boundary;
+                if offline && timestamp != 0 {
+                    row.timestamp = Some(timestamp as i32);
+                }
+                row.time_source = Some(if outgoing || offline && timestamp == 0 {
+                    TimeSource::Local
+                } else if offline {
+                    TimeSource::Sent
+                } else {
+                    TimeSource::Receipt
+                });
+            }
+        }
+    }
+
     pub fn on_net(&mut self, event: NetEvent, now: Instant) {
         self.dirty = true;
         match event {
             NetEvent::RegionHandshake(info) => {
+                self.log_region_ids.insert(info.handle, info.region_id);
+                self.sync_chat_service_context();
                 self.world.set_region_name(info.handle, &info.name);
                 if info.handle == self.world.region {
                     self.handshake = true;
@@ -992,10 +1458,20 @@ impl App {
                     self.inv.failed.clear();
                 }
                 self.world.main_region(handle);
+                self.sync_chat_service_context();
                 // A connected neighbour can become main without another caps event.
                 self.fetch_folders();
             }
             NetEvent::Capabilities { handle, caps } => {
+                if let (Some(list), Some(history)) = (
+                    caps.get("PersistentChatConversationsRequest"),
+                    caps.get("PersistentChatHistoryRequest"),
+                ) {
+                    self.log_region_caps.insert(handle, (list.clone(), history.clone()));
+                } else {
+                    self.log_region_caps.remove(&handle);
+                }
+                self.sync_chat_service_context();
                 let ready = caps.contains_key("InventoryAPIv3") || caps.contains_key("FetchInventoryDescendents2");
                 let newly_ready = if ready {
                     self.inventory_regions.insert(handle)
@@ -1013,6 +1489,20 @@ impl App {
             }
             NetEvent::RegionRemoved { handle } => {
                 self.inventory_regions.remove(&handle);
+                self.log_region_ids.remove(&handle);
+                self.log_region_caps.remove(&handle);
+                self.sync_chat_service_context();
+            }
+            NetEvent::ChatServiceResponse { id, status, body } => {
+                if let Some(sender) = &self.chat_log {
+                    let _ = sender.send(chat_log::Job::Response { id, status, body });
+                }
+            }
+            NetEvent::MuteList(source) => {
+                self.mutes.on_server(source.clone(), None);
+                if let Some(sender) = &self.chat_log {
+                    let _ = sender.send(chat_log::Job::Mutes(source));
+                }
             }
             NetEvent::AgentMovementComplete { position, .. } => self.world.position = position,
             NetEvent::ObjectProperties(props) => self.world.set_props(&props),
@@ -1020,6 +1510,9 @@ impl App {
                 for id in self.friends.set_online(&ids, online) {
                     self.world.ask_name(id);
                     let name = self.world.chat_name(id);
+                    if self.world.find(BufferKind::Im(id)).is_some() {
+                        self.transcript_system(BufferKind::Im(id), chat_log::semantics::online_text(&name, online));
+                    }
                     self.system(if online {
                         tr!("tui-friend-online", name = name)
                     } else {
@@ -1072,11 +1565,17 @@ impl App {
                     if !inv.from.is_nil() {
                         self.world.note_sender_name(inv.from, &inv.from_name);
                     }
-                    let mention = world::mentions(&inv.message, &self.my_names);
-                    let (text, kind) = Self::emote_split(&inv.message);
+                    let mention = self.config.keywords.matches(&inv.message, &self.my_names);
+                    let raw = if inv.offline {
+                        chat_log::semantics::saved_prefix(inv.timestamp) + &inv.message
+                    } else {
+                        inv.message.clone()
+                    };
+                    let (text, kind) = Self::emote_split(&raw);
                     let who = self.world.chat_name_or(inv.from, &inv.from_name);
                     let speaker = (!inv.from.is_nil()).then_some((inv.from, SpeakerFmt::Plain));
-                    self.push_line(i, Self::spoken_line(who, speaker, text, kind, mention));
+                    let original = Some((who.clone(), raw));
+                    self.push_line_with_original(i, Self::spoken_line(who, speaker, text, kind, mention), original);
                     self.ring_mention(mention);
                 }
             }
@@ -1108,6 +1607,7 @@ impl App {
                 for g in groups {
                     self.groups.insert(g.id, g.name);
                 }
+                self.groups_loaded = true;
             }
             NetEvent::GroupDropped(id) => {
                 self.groups.remove(&id);
@@ -1339,6 +1839,7 @@ impl App {
             ),
             _ => self.dirty = false,
         }
+        self.flush_pending_logs();
         let stops = self.world.take_animation_stops();
         self.animate(stops);
         let on_object = self.world.on_object();
@@ -1367,6 +1868,9 @@ impl App {
             ChatType::StartTyping => return self.world.set_typing(m.source_id, true),
             ChatType::StopTyping => return self.world.set_typing(m.source_id, false),
             _ => {}
+        }
+        if self.mutes.text_muted(&m.source_id, &m.from_name) {
+            return;
         }
         if m.chat_type == ChatType::OwnerSay && m.message.starts_with('@') {
             let sitting = self.world.sitting_on();
@@ -1403,8 +1907,20 @@ impl App {
             ChatSourceType::Object => (fmt.apply(world::dedup_object_sender(&m.from_name)), None),
             _ => (fmt.apply(m.from_name.clone()), None),
         };
-        let mention = !ours && world::mentions(&text, &self.my_names);
-        self.push_line(0, Self::spoken_line(who, speaker, text, kind, mention));
+        let mention = !ours && self.config.keywords.matches(&text, &self.my_names);
+        let from = match m.source_type {
+            ChatSourceType::Agent if !m.source_id.is_nil() => self.world.chat_name_or(m.source_id, &m.from_name),
+            ChatSourceType::Object => world::dedup_object_sender(&m.from_name),
+            _ if kind == LineKind::System => String::new(),
+            _ => m.from_name.clone(),
+        };
+        let verb = match m.chat_type {
+            ChatType::Whisper => "whispers: ",
+            ChatType::Shout => "shouts: ",
+            _ => "",
+        };
+        let original = Some((from, format!("{verb}{}", m.message)));
+        self.push_line_with_original(0, Self::spoken_line(who, speaker, text, kind, mention), original);
         self.ring_mention(mention);
         if !ours && self.afk && self.config.bell.local_when_afk {
             self.bell = true;
@@ -1414,11 +1930,23 @@ impl App {
     fn on_im(&mut self, m: InstantMessage) {
         let from = m.from_agent_id;
         let me = self.agent();
+        if from != me && self.mutes.text_muted(&from, &m.from_name) {
+            return;
+        }
         if !from.is_nil()
             && m.from_name != "Second Life"
             && !matches!(m.dialog, im::GROUP_INVITATION | im::FROM_TASK | im::TASK_INVENTORY_OFFERED)
         {
             self.world.note_sender_name(from, &m.from_name);
+        }
+        if matches!(
+            m.dialog,
+            im::LURE_USER | im::TELEPORT_REQUEST | im::INVENTORY_OFFERED | im::FRIENDSHIP_OFFERED
+        ) && !m.from_group
+            && !from.is_nil()
+            && self.rlva.can_recv_im(from)
+        {
+            self.transcript_offer(from, from, m.dialog, &m.message, m.offline, m.timestamp);
         }
         match m.dialog {
             im::TYPING_START | im::TYPING_STOP => {
@@ -1428,20 +1956,61 @@ impl App {
             }
             im::NOTHING_SPECIAL | im::BUSY_AUTO_RESPONSE if !m.from_group => {
                 if from.is_nil() || m.from_name == "Second Life" {
-                    return self.system(m.message);
+                    return self.server_system(m.message);
+                }
+                if !self.rlva.can_recv_im(from) {
+                    return;
                 }
                 let i = self.im_buffer(from);
                 self.world.buffers[i].typing = false;
                 self.world.buffers[i].session = m.session_id;
-                let (text, kind) = Self::emote_split(&m.message);
+                let saved = if m.offline {
+                    chat_log::semantics::saved_prefix(m.timestamp)
+                } else {
+                    String::new()
+                };
+                let raw = format!("{saved}{}", m.message);
+                let raw = if m.dialog == im::BUSY_AUTO_RESPONSE {
+                    tr!("world-status-auto-response", value0 = raw)
+                } else {
+                    raw
+                };
+                let (text, kind) = Self::emote_split(&raw);
                 let base = self.world.chat_name_or(from, &m.from_name);
                 let (who, fmt, kind) = if m.dialog == im::BUSY_AUTO_RESPONSE {
                     (SpeakerFmt::AutoResponse.apply(base), SpeakerFmt::AutoResponse, LineKind::System)
                 } else {
                     (base, SpeakerFmt::Plain, kind)
                 };
-                let text = if m.offline { tr!("tui-offline-im", text = text) } else { text };
-                self.push_line(i, Self::spoken_line(who, Some((from, fmt)), text, kind, true));
+                let original = Some((self.world.chat_name_or(from, &m.from_name), raw));
+                self.push_line_with_original(i, Self::spoken_line(who, Some((from, fmt)), text, kind, true), original);
+                if let Some(row) = self.log_models.get_mut(&BufferKind::Im(from)).and_then(|rows| rows.first_mut()) {
+                    use chat_log::service::message::TimeSource;
+                    row.original_text = Some(m.message.clone());
+                    if m.offline && m.timestamp != 0 {
+                        row.timestamp = Some(m.timestamp as i32);
+                    }
+                    row.time_source = Some(if !m.offline {
+                        TimeSource::Receipt
+                    } else if m.timestamp != 0 {
+                        TimeSource::Sent
+                    } else {
+                        TimeSource::Local
+                    });
+                }
+                if m.offline
+                    && let (Some(sender), Some(stem)) = (&self.chat_log, self.log_stems.get(&BufferKind::Im(from)))
+                {
+                    let _ = sender.send(chat_log::Job::Conversation(chat_log::conversations::Conversation {
+                        time: chat_log::conversations::now(),
+                        kind: chat_log::conversations::Kind::Private,
+                        name: self.world.chat_name(from),
+                        history_file: stem.clone(),
+                        session: p2p_session(me, from),
+                        participant: from,
+                        offline: i != self.current,
+                    }));
+                }
                 if self.config.bell.im {
                     self.bell = true;
                 }
@@ -1471,18 +2040,26 @@ impl App {
                 });
                 let i = self.world.buffer(BufferKind::Session(session), || title);
                 self.world.buffers[i].session = session;
-                let mention = world::mentions(&m.message, &self.my_names);
+                let mention = self.config.keywords.matches(&m.message, &self.my_names);
                 let (text, kind) = Self::emote_split(&m.message);
                 let who = self.world.chat_name_or(from, &m.from_name);
                 let speaker = (!from.is_nil()).then_some((from, SpeakerFmt::Plain));
-                self.push_line(i, Self::spoken_line(who, speaker, text, kind, mention));
+                let original = Some((who.clone(), m.message.clone()));
+                self.push_line_with_original(i, Self::spoken_line(who, speaker, text, kind, mention), original);
                 self.ring_mention(mention);
             }
             im::FROM_TASK => {
-                let line = Self::line(world::dedup_object_sender(&m.from_name), m.message, LineKind::Object, false);
-                self.push_line(0, line);
+                let from = world::dedup_object_sender(&m.from_name);
+                let text = if m.offline {
+                    chat_log::semantics::saved_prefix(m.timestamp) + &m.message
+                } else {
+                    m.message
+                };
+                let original = Some((from.clone(), text.clone()));
+                let line = Self::line(from, text, LineKind::Object, false);
+                self.push_line_with_original(0, line, original);
             }
-            im::MESSAGEBOX | im::CONSOLE_AND_CHAT_HISTORY => self.system(m.message),
+            im::MESSAGEBOX | im::CONSOLE_AND_CHAT_HISTORY => self.server_system(m.message),
             im::INVENTORY_OFFERED | im::TASK_INVENTORY_OFFERED => {
                 let task = m.dialog == im::TASK_INVENTORY_OFFERED;
                 let asset_type = if task {
@@ -1521,11 +2098,21 @@ impl App {
                 };
                 self.prompt(title, m.message, kind, self.config.bell.im, Instant::now());
             }
-            im::GROUP_NOTICE => self.system(tr!(
-                "tui-group-notice",
-                name = self.world.chat_name_or(from, &m.from_name),
-                text = m.message
-            )),
+            im::GROUP_NOTICE => {
+                if let Some(bucket) = aurora_net::groups::notice_bucket(&m.binary_bucket)
+                    && !self.mutes.group_chat_muted(&bucket.group)
+                {
+                    let (subject, body) = m.message.split_once('|').unwrap_or((&m.message, ""));
+                    if let Some(text) = chat_log::semantics::notice_chat_text(&m.from_name, subject, body, true) {
+                        self.transcript_system(BufferKind::Session(bucket.group), text);
+                    }
+                }
+                self.system(tr!(
+                    "tui-group-notice",
+                    name = self.world.chat_name_or(from, &m.from_name),
+                    text = m.message
+                ));
+            }
             im::INVENTORY_ACCEPTED => self.system(tr!("tui-offer-accepted", name = self.world.chat_name_or(from, &m.from_name))),
             im::INVENTORY_DECLINED => self.system(tr!("tui-offer-declined", name = self.world.chat_name_or(from, &m.from_name))),
             im::LURE_DECLINED => self.system(tr!("tui-lure-declined", name = self.world.chat_name_or(from, &m.from_name))),
@@ -1668,24 +2255,28 @@ impl App {
         if !self.rlva.can_im(to) {
             return self.system(tr!("tui-rlva-blocked"));
         }
-        let cmds = composer::parts(text)
+        let cmds = aurora_net::message_split::message_parts(text)
             .into_iter()
-            .map(|message| NetCommand::SendIm { to, message })
+            .map(|message| NetCommand::SendIm {
+                to,
+                message: message.to_owned(),
+            })
             .collect();
         self.send_paced(cmds, now);
         let i = self.im_buffer(to);
         let (body, kind) = Self::emote_split(text);
         let me = self.agent();
         let who = self.world.chat_name(me);
-        self.push_line(
+        self.push_line_with_original(
             i,
             Self::spoken_line(
-                who,
+                who.clone(),
                 Some((me, SpeakerFmt::Plain)),
                 body,
                 if kind == LineKind::Say { LineKind::Own } else { kind },
                 false,
             ),
+            Some((who, text.to_owned())),
         );
     }
 
@@ -1712,15 +2303,16 @@ impl App {
             let (body, kind) = Self::emote_split(text);
             let me = self.agent();
             let who = self.world.chat_name(me);
-            self.push_line(
+            self.push_line_with_original(
                 i,
                 Self::spoken_line(
-                    who,
+                    who.clone(),
                     Some((me, SpeakerFmt::Plain)),
                     body,
                     if kind == LineKind::Say { LineKind::Own } else { kind },
                     false,
                 ),
+                Some((who, text.to_owned())),
             );
         }
     }
@@ -1830,6 +2422,15 @@ impl App {
         }
         self.refresh_menu();
         self.dirty = true;
+    }
+
+    fn compose_if_empty(&mut self, text: &str) {
+        if self.input.is_empty() {
+            self.compose(text);
+        } else {
+            self.focus_composer();
+            self.system(tr!("tui-draft-preserved"));
+        }
     }
 
     /// The one place a typed `/command`, a palette entry or a button runs.
@@ -2121,6 +2722,7 @@ impl App {
         } else {
             String::new()
         };
+        self.transcript_offer(to, self.agent(), im::TELEPORT_REQUEST, &message, false, 0);
         self.out.push(NetCommand::SendImDialog {
             to,
             dialog: im::TELEPORT_REQUEST,
@@ -2136,6 +2738,7 @@ impl App {
             "" => tr!("tui-lure-message").to_owned(),
             m => m.to_owned(),
         };
+        self.transcript_offer(to, self.agent(), im::LURE_USER, &message, false, 0);
         self.out.push(NetCommand::OfferTeleport { to: vec![to], message });
         self.system(tr!("tui-lure-sent", name = self.world.chat_name(to)));
     }
@@ -2197,7 +2800,7 @@ impl App {
                 && (p.z - self.world.self_position().z).abs() <= 2.0
                 && self.walk_ready()
         }) else {
-            return self.system(tr!("tui-walk-unavailable"));
+            return self.system(tr!("tui-walk-unavailable-100"));
         };
         self.stop_walk(tr!("tui-walk-cancelled"));
         self.walk = Some(Walk {
@@ -2630,6 +3233,26 @@ impl App {
             }
             KeyCode::PageUp => self.scroll += PAGE,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
+            KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let rows = crate::composer::rows(&self.input, self.composer_width);
+                let row = crate::composer::cursor_row(&rows, self.cursor);
+                let column = crate::composer::column(&self.input, rows[row].start, self.cursor);
+                let next = if key.code == KeyCode::Up {
+                    row.saturating_sub(1)
+                } else {
+                    (row + 1).min(rows.len() - 1)
+                };
+                let mut cursor = crate::composer::at_column(&self.input, &rows[next], column);
+                if next != row
+                    && cursor == rows[next].end
+                    && rows.get(next + 1).is_some_and(|following| following.start == cursor)
+                    && cursor > rows[next].start
+                {
+                    cursor = prev_boundary(&self.input, cursor);
+                }
+                self.cursor = cursor;
+                return true;
+            }
             KeyCode::Up if menu => {
                 self.menu.selected = self.menu.selected.min(self.menu_items().len() - 1).saturating_sub(1);
                 return true;
@@ -2750,6 +3373,7 @@ impl App {
             KeyCode::F(6) if plain => self.switch((self.current + 1) % n),
             KeyCode::F(1) if plain => self.run_command(Cmd::Help, "", now),
             KeyCode::F(2) if plain => self.run_command(Cmd::Palette, "", now),
+            KeyCode::F(4) if plain => self.run_command(Cmd::Dialogs, "", now),
             KeyCode::F(3) if plain => {
                 if self.sidebar && self.focus == Focus::Sidebar {
                     self.focus_composer();
@@ -2924,7 +3548,7 @@ impl App {
             // The message is typed, as in Firestorm's request dialog.
             PersonAct::RequestTp => {
                 self.open_im(id);
-                self.compose("/tprequest ");
+                self.compose_if_empty("/tprequest ");
             }
         }
         self.dirty = true;
@@ -3172,8 +3796,7 @@ impl App {
             KeyCode::Char('T') if person.is_some() => {
                 if let Some(id) = person {
                     self.open_im(id);
-                    self.input = "/tprequest ".to_owned();
-                    self.cursor = self.input.len();
+                    self.compose_if_empty("/tprequest ");
                 }
             }
             KeyCode::Char('$') if person.is_some() => {
@@ -3618,12 +4241,9 @@ impl App {
             self.overlay = Overlay::None;
             return true;
         };
-        if key.code == KeyCode::Esc {
-            self.overlay = Overlay::None;
-            return true;
-        }
         match &prompt.kind {
             Kind::TextBox { .. } => match key.code {
+                KeyCode::Esc => self.overlay = Overlay::None,
                 KeyCode::Enter => {
                     let t = std::mem::take(text);
                     let a = if t.is_empty() { Answer::Ignore } else { Answer::Text(t) };
@@ -3638,9 +4258,18 @@ impl App {
             },
             Kind::Menu { buttons, .. } => {
                 let count = buttons.len();
+                let yes_no = dialogs::yes_no(buttons);
                 match key.code {
+                    KeyCode::Enter if count > 0 => self.answer(id, Answer::Button(yes_no.map_or(0, |(yes, _)| yes))),
+                    KeyCode::Esc => {
+                        if let Some((_, no)) = yes_no {
+                            self.answer(id, Answer::Button(no));
+                        } else {
+                            self.overlay = Overlay::None;
+                        }
+                    }
                     KeyCode::Char('x') => self.answer(id, Answer::Ignore),
-                    KeyCode::Char('d') | KeyCode::Tab => self.open_dialog(Some(id)),
+                    KeyCode::Char('d') | KeyCode::Tab | KeyCode::F(4) => self.open_dialog(Some(id)),
                     KeyCode::Char(c) => {
                         if let Some(i) = dialogs::index_of_key(c).filter(|i| *i < count) {
                             self.answer(id, Answer::Button(i));
@@ -3653,10 +4282,10 @@ impl App {
                 self.copy_urls.push(url.clone());
             }
             _ => match key.code {
-                KeyCode::Char('y') => self.answer(id, Answer::Yes),
-                KeyCode::Char('n') => self.answer(id, Answer::No),
+                KeyCode::Char('y') | KeyCode::Enter => self.answer(id, Answer::Yes),
+                KeyCode::Char('n') | KeyCode::Esc => self.answer(id, Answer::No),
                 KeyCode::Char('x') => self.answer(id, Answer::Ignore),
-                KeyCode::Char('d') | KeyCode::Tab => self.open_dialog(Some(id)),
+                KeyCode::Char('d') | KeyCode::Tab | KeyCode::F(4) => self.open_dialog(Some(id)),
                 _ => {}
             },
         }
@@ -3765,14 +4394,15 @@ mod tests {
     }
 
     #[test]
-    fn tui_walk_to_requires_precise_say_range_and_standing() {
+    fn tui_walk_to_requires_precise_range_and_standing() {
         use crate::world::Seen;
         let now = Instant::now();
         let mut app = App::new(&crate::login::offline(), Config::default(), true, now);
         let person = Uuid::from_u128(99);
         for (position, allowed) in [
-            (Vec3::new(20.01, 0.0, 0.0), false),
-            (Vec3::new(20.0, 0.0, 0.0), true),
+            (Vec3::new(100.01, 0.0, 0.0), false),
+            (Vec3::new(100.0, 0.0, 0.0), true),
+            (Vec3::new(25.0, 0.0, 0.0), true),
             (Vec3::new(10.0, 0.0, 3.0), false),
         ] {
             app.world.seen(
@@ -3812,6 +4442,29 @@ mod tests {
         app.walk_to(person, now);
         app.set_afk(true, false);
         assert!(!app.walking());
+    }
+
+    #[test]
+    fn tui_long_walk_continues_past_thirty_seconds_when_making_progress() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let person = Uuid::from_u128(99);
+        app.world.seen(
+            app.world.region,
+            &[crate::world::Seen {
+                full_id: person,
+                local_id: 99,
+                avatar: true,
+                position: Vec3::new(100.0, 0.0, 0.0),
+                ..Default::default()
+            }],
+        );
+        app.walk_to(person, now);
+        for second in 1..=35 {
+            app.world.position = Vec3::new(second as f32 * 0.5, 0.0, 0.0);
+            app.update_walk(now + Duration::from_secs(second));
+        }
+        assert!(app.walking());
     }
 
     #[test]
@@ -4222,16 +4875,12 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::Dialog { id: current, .. } if current == id));
         assert_eq!(app.dialogs.len(), 1);
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
-        assert_eq!(app.dialogs.len(), 1);
-        assert!(app.open_urls.is_empty());
-        app.open_dialog(None);
-        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), now);
         assert!(app.dialogs.is_empty());
         assert!(app.open_urls.is_empty());
 
         app.on_net(event("https://example.invalid/page"), now);
         app.open_dialog(None);
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
         assert_eq!(app.open_urls, ["https://example.invalid/page"]);
         assert!(app.dialogs.is_empty());
         assert_ne!(id, 0);
@@ -4302,6 +4951,550 @@ mod tests {
         assert_eq!(next_boundary(s, 1), 3);
         assert_eq!(prev_boundary(s, 7), 3);
         assert_eq!(prev_boundary(s, 0), 0);
+    }
+
+    #[test]
+    fn tui_keyword_alerts_and_chat_log_capture_incoming_chat() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        app.config.keywords = crate::config::Keywords::Custom(vec!["dragon".into()]);
+        let (sender, received) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        let resident = Uuid::from_u128(123);
+        let message = |text: &str| ChatMessage {
+            region: None,
+            from_name: "Example".into(),
+            source_id: resident,
+            owner_id: resident,
+            source_type: ChatSourceType::Agent,
+            chat_type: ChatType::Normal,
+            position: Vec3::ZERO,
+            message: text.into(),
+        };
+        app.on_net(NetEvent::Chat(message("A DRAGON arrives")), now);
+        assert!(app.world.buffers[0].lines.back().unwrap().mention);
+        assert!(app.bell);
+        let next_entry = || {
+            received
+                .try_iter()
+                .find_map(|job| match job {
+                    chat_log::Job::Append(entry) => Some(entry),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let entry = next_entry();
+        assert_eq!(entry.kind, BufferKind::Local);
+        assert_eq!(entry.line.text, "A DRAGON arrives");
+
+        app.bell = false;
+        app.config.keywords = crate::config::Keywords::Off;
+        app.on_net(NetEvent::Chat(message("dragon")), now);
+        assert!(!app.world.buffers[0].lines.back().unwrap().mention);
+        assert!(!app.bell);
+
+        app.config.keywords = crate::config::Keywords::Custom(vec!["dragon".into()]);
+        let session = Uuid::from_u128(456);
+        app.groups.insert(session, "Example Group".into());
+        let im = InstantMessage {
+            from_agent_id: resident,
+            from_name: "Example".into(),
+            to_agent_id: app.agent(),
+            dialog: im::NOTHING_SPECIAL,
+            session_id: Uuid::from_u128(444),
+            message: "private".into(),
+            offline: false,
+            from_group: false,
+            binary_bucket: Vec::new(),
+            timestamp: 0,
+        };
+        app.on_net(NetEvent::InstantMessage(im.clone()), now);
+        app.bell = false;
+        app.on_net(
+            NetEvent::InstantMessage(InstantMessage {
+                dialog: im::SESSION_SEND,
+                session_id: session,
+                message: "a Dragon".into(),
+                from_group: true,
+                ..im
+            }),
+            now,
+        );
+        let group = app.world.find(BufferKind::Session(session)).unwrap();
+        assert!(app.world.buffers[group].lines.back().unwrap().mention);
+        assert!(app.bell);
+        assert_eq!(next_entry().kind, BufferKind::Local);
+        assert_eq!(next_entry().kind, BufferKind::Im(resident));
+        assert_eq!(next_entry().kind, app.world.buffers[group].kind);
+    }
+
+    #[test]
+    fn tui_chat_log_desktop_handoff_restores_and_persists_both_sides() {
+        use aurora_net::chat_service::{HistoryRow, TimeUuidKey, UUID_EPOCH, direct_conversation_id, format_time_uuid};
+        use chat_log::{chat_service, conversations, desktop};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let timeout = Duration::from_secs(10);
+        let peer = Uuid::from_u128(17);
+        let long = format!("/me {}", "waves ".repeat(220));
+        for (shared, archived, outgoing) in [
+            (false, false, "/me  waves\n  another line"),
+            (true, false, "/me  waves\n  another line"),
+            (false, true, "/me  waves\n  another line"),
+            (true, true, long.as_str()),
+        ] {
+            let root = Fixture(std::env::temp_dir().join(format!("aurora-tui-handoff-{}", Uuid::new_v4())));
+            let login = crate::login::offline();
+            let agent = login.agent_id;
+            if shared {
+                let dir = root.0.join("offline_resident");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("chat.txt"), "").unwrap();
+            }
+            let mut desktop = desktop::ChatLog::default();
+            desktop.set_folder(Some(root.0.clone()));
+            desktop.set_sharing(shared);
+            desktop.set_grid("agni".into());
+            desktop.login_named(agent, Some((&login.first_name, &login.last_name)));
+            assert!(desktop.settle(timeout));
+            desktop.poll_conversations();
+            let transcript_dir = desktop.dir().unwrap().to_path_buf();
+            desktop.conversations.log(conversations::Conversation {
+                time: conversations::now(),
+                kind: conversations::Kind::Private,
+                name: "Jane Doe".into(),
+                history_file: "Jane Doe".into(),
+                session: p2p_session(agent, peer),
+                participant: peer,
+                offline: false,
+            });
+            desktop.append_peer(
+                Some(peer),
+                "Jane Doe",
+                SystemTime::now() - Duration::from_secs(86400),
+                "Jane Doe",
+                "desktop earlier",
+            );
+            desktop.logout();
+            assert!(desktop.flush(timeout));
+            let metadata_before = std::fs::read(transcript_dir.join("conversation.log")).ok();
+            let archive_dir = chat_service::storage::folder(&root.0.join(agent.to_string()), "agni");
+            let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let make_row = |offset: i64, from: Uuid, name: &str, text: &str| {
+                let secs = (now_secs as i64 + offset) as u64;
+                let key = TimeUuidKey {
+                    ticks: UUID_EPOCH + secs * 10_000_000,
+                    tail: [i8::MIN, 0, 0, 0, 0, 0, 0, 0],
+                };
+                HistoryRow {
+                    conversation_id: direct_conversation_id(agent, peer),
+                    msg_id: format_time_uuid(&key),
+                    key,
+                    from_id: from,
+                    from_name: name.into(),
+                    message: text.into(),
+                    dialog: 0,
+                    created_at: chrono::DateTime::from_timestamp(secs as i64, 0)
+                        .unwrap()
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                }
+            };
+            let old = make_row(-100, peer, "Jane Doe", "service earlier");
+            let parts = aurora_net::message_split::message_parts(outgoing);
+            let sent: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .map(|(index, part)| make_row(index as i64, agent, "Offline Resident", part))
+                .collect();
+            let reply = make_row(sent.len() as i64, peer, "Jane Doe", "tui reply");
+            if archived {
+                let mut storage = chat_service::storage::Storage::new(archive_dir.clone(), agent);
+                let prepared = storage.prepare_archive(peer, 0).unwrap();
+                assert!(
+                    storage
+                        .publish_rows(peer, std::slice::from_ref(&old), false, prepared.summary)
+                        .is_some()
+                );
+            }
+            let writer = chat_log::Writer::start(&root.0, Some(&root.0), agent, &login.first_name, &login.last_name, "agni").unwrap();
+            let mut app = App::new(
+                &login,
+                Config {
+                    chat_log: true,
+                    ..Config::default()
+                },
+                false,
+                Instant::now(),
+            );
+            app.chat_log = Some(writer.sender.clone());
+            app.world.set_legacy_name(peer, "Jane", "Doe");
+            let index = app.im_buffer(peer);
+            app.switch(index);
+            app.sync_log_buffers();
+            loop {
+                let loaded = writer.loaded.recv_timeout(timeout).unwrap();
+                let private = loaded.kind == BufferKind::Im(peer);
+                app.restore_chat_history(loaded);
+                if private {
+                    break;
+                }
+            }
+            assert!(app.world.buffers[index].lines.iter().any(|line| line.text == "desktop earlier"));
+            if archived {
+                assert!(app.world.buffers[index].lines.iter().any(|line| line.text == "service earlier"));
+            }
+            assert!(!app.world.buffers[index].unread);
+            assert!(!app.bell);
+            app.send_im(peer, outgoing, Instant::now());
+            app.on_im(InstantMessage {
+                from_agent_id: peer,
+                from_name: "Jane Doe".into(),
+                to_agent_id: agent,
+                dialog: im::NOTHING_SPECIAL,
+                session_id: p2p_session(agent, peer),
+                message: "tui reply".into(),
+                offline: false,
+                from_group: false,
+                binary_bucket: Vec::new(),
+                timestamp: 0,
+            });
+            if archived {
+                writer
+                    .sender
+                    .send(chat_log::Job::Mutes(aurora_net::MuteListSource::ServerEmpty))
+                    .unwrap();
+                writer
+                    .sender
+                    .send(chat_log::Job::Context(Some(chat_service::Context {
+                        region_id: Uuid::from_u128(91),
+                        list_url: "https://example.invalid/list".into(),
+                        history_url: "https://example.invalid/history".into(),
+                    })))
+                    .unwrap();
+                loop {
+                    if let aurora_net::NetCommand::ChatServiceRequest { id, body, .. } = writer.requests.recv_timeout(timeout).unwrap() {
+                        let history_request = body.is_some();
+                        let response = if history_request {
+                            let mut messages = aurora_llsd::Llsd::new_array();
+                            for row in std::iter::once(&reply).chain(sent.iter().rev()).chain(std::iter::once(&old)) {
+                                let mut message = aurora_llsd::Llsd::new_map();
+                                message.insert("conversation_id", row.conversation_id.clone());
+                                message.insert("msg_id", row.msg_id.clone());
+                                message.insert("from_id", row.from_id.to_string());
+                                message.insert("from_name", row.from_name.clone());
+                                message.insert("message", row.message.clone());
+                                message.insert("dialog", row.dialog);
+                                message.insert("created_at", row.created_at.clone());
+                                messages.push(message);
+                            }
+                            let mut page = aurora_llsd::Llsd::new_map();
+                            page.insert("conversation_id", direct_conversation_id(agent, peer));
+                            page.insert("limit", 100);
+                            page.insert("messages", messages);
+                            page
+                        } else {
+                            let mut entry = aurora_llsd::Llsd::new_map();
+                            entry.insert("conversation_type", "direct");
+                            entry.insert("conversation_id", direct_conversation_id(agent, peer));
+                            entry.insert("other_participant_id", peer.to_string());
+                            entry.insert("last_msg_id", reply.msg_id.clone());
+                            let mut list = aurora_llsd::Llsd::new_array();
+                            list.push(entry);
+                            list
+                        };
+                        writer
+                            .sender
+                            .send(chat_log::Job::Response {
+                                id,
+                                status: 200,
+                                body: Some(response),
+                            })
+                            .unwrap();
+                        if history_request {
+                            break;
+                        }
+                    }
+                }
+                loop {
+                    app.restore_chat_history(writer.loaded.recv_timeout(timeout).unwrap());
+                    if app
+                        .log_histories
+                        .get(&BufferKind::Im(peer))
+                        .is_some_and(|h| h.latest_service_key() == reply.key)
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    app.world.buffers[index]
+                        .lines
+                        .iter()
+                        .filter(|line| line.text == "tui reply")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    app.world.buffers[index]
+                        .lines
+                        .iter()
+                        .filter(|line| line.text == App::emote_split(outgoing).0)
+                        .count(),
+                    1
+                );
+                assert_eq!(app.world.buffers[index].lines.len(), 4);
+            }
+            app.chat_log = None;
+            writer.finish().unwrap();
+            let mut reopened = desktop::ChatLog::default();
+            reopened.set_folder(Some(root.0.clone()));
+            reopened.set_sharing(shared);
+            reopened.set_grid("agni".into());
+            reopened.login_named(agent, Some((&login.first_name, &login.last_name)));
+            assert!(reopened.settle(timeout));
+            let storage = chat_service::storage::Storage::new(archive_dir, agent);
+            let read = chat_service::ViewRead {
+                epoch: 0,
+                include_service: true,
+                archive_serial: 0,
+                deleted_before_ticks: 0,
+                preview: Vec::new(),
+            };
+            let rows =
+                chat_service::stitch::read_stitched(&storage, agent, peer, reopened.family_of(Some(peer), "Jane Doe"), &read, 200).messages;
+            let texts: Vec<_> = rows.iter().map(|row| row.message.as_str()).collect();
+            let mut expected = vec!["desktop earlier"];
+            if archived {
+                expected.push("service earlier");
+                expected.extend(parts.iter().copied());
+            } else {
+                expected.push(outgoing);
+            }
+            expected.push("tui reply");
+            assert_eq!(texts, expected, "shared={shared}, archived={archived}");
+            let paths = chat_log::names::all_candidate_files(&transcript_dir, Some(peer), "Jane Doe");
+            let plaintext = chat_log::store::read_combined_files(&paths);
+            assert_eq!(plaintext.iter().filter(|line| line.text == outgoing).count(), 1);
+            if shared {
+                assert_eq!(std::fs::read(transcript_dir.join("conversation.log")).ok(), metadata_before);
+            } else {
+                let index = conversations::parse_file(
+                    &std::fs::read(transcript_dir.join("conversation.log")).unwrap(),
+                    conversations::now(),
+                )
+                .0;
+                assert!(
+                    index
+                        .iter()
+                        .any(|entry| entry.session == p2p_session(agent, peer) && entry.history_file == "Jane Doe")
+                );
+            }
+            reopened.logout();
+            assert!(reopened.flush(timeout));
+        }
+    }
+
+    #[test]
+    fn tui_chat_log_keeps_saved_messages_raw_emotes_and_desktop_speaker_names() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, received) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        let peer = Uuid::from_u128(17);
+        app.world.set_legacy_name(peer, "Jane", "Doe");
+        let name = app.world.names.get_mut(&peer).unwrap();
+        name.username = "jane.doe".into();
+        name.display_name = "Starlight".into();
+        name.is_default = false;
+        let packet = InstantMessage {
+            from_agent_id: peer,
+            from_name: "Jane Doe".into(),
+            to_agent_id: app.agent(),
+            dialog: im::NOTHING_SPECIAL,
+            session_id: p2p_session(app.agent(), peer),
+            message: "/me  waves\n\n  indented".into(),
+            offline: true,
+            from_group: false,
+            binary_bucket: Vec::new(),
+            timestamp: 1_767_268_800,
+        };
+        app.on_im(packet.clone());
+        app.on_im(InstantMessage {
+            dialog: im::FROM_TASK,
+            from_name: "Object".into(),
+            ..packet.clone()
+        });
+        app.groups.insert(Uuid::from_u128(18), "Example group".into());
+        app.on_net(
+            NetEvent::SessionInvite(aurora_net::social::SessionInvite {
+                session: Uuid::from_u128(18),
+                from: peer,
+                from_name: "Jane Doe".into(),
+                session_name: "Example group".into(),
+                message: packet.message.clone(),
+                offline: true,
+                timestamp: packet.timestamp,
+            }),
+            now,
+        );
+        let entries: Vec<_> = received
+            .try_iter()
+            .filter_map(|job| match job {
+                chat_log::Job::Append(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].original.as_ref().unwrap().0, "Starlight (Jane Doe)");
+        for entry in &entries {
+            let text = &entry.original.as_ref().unwrap().1;
+            assert!(text.starts_with("(Saved "));
+            assert!(text.ends_with("/me  waves\n\n  indented"));
+        }
+        let model = app.log_models.get(&BufferKind::Im(peer)).unwrap();
+        assert_eq!(model[0].original_text.as_deref(), Some(packet.message.as_str()));
+        assert_eq!(model[0].time_source, Some(chat_log::service::message::TimeSource::Sent));
+        assert_eq!(model[0].timestamp, Some(packet.timestamp as i32));
+    }
+
+    #[test]
+    fn tui_chat_log_logs_offers_and_notices_but_not_command_replies() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, received) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        let peer = Uuid::from_u128(17);
+        let group = Uuid::from_u128(18);
+        app.world.set_legacy_name(peer, "Jane", "Doe");
+        app.groups.insert(group, "Example group".into());
+        app.offer_teleport(peer, "join us");
+        app.request_teleport(peer, "may I visit?");
+        let mut bucket = vec![0, 0];
+        bucket.extend(group.as_bytes());
+        bucket.push(0);
+        app.on_im(InstantMessage {
+            from_agent_id: peer,
+            from_name: "Jane Doe".into(),
+            to_agent_id: app.agent(),
+            dialog: im::GROUP_NOTICE,
+            session_id: Uuid::from_u128(19),
+            message: "Subject|First line\n\n  body".into(),
+            offline: false,
+            from_group: false,
+            binary_bucket: bucket,
+            timestamp: 0,
+        });
+        app.answering(|app| app.system("not a transcript message"));
+        let entries: Vec<_> = received
+            .try_iter()
+            .filter_map(|job| match job {
+                chat_log::Job::Append(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, BufferKind::Im(peer));
+        assert!(entries[0].original.as_ref().unwrap().1.contains("join us"));
+        assert!(entries[1].original.as_ref().unwrap().1.contains("secondlife:///app/agent/"));
+        assert_eq!(entries[2].stem, "Example group (group)");
+        assert!(entries[2].original.as_ref().unwrap().1.contains("\nSubject\nFirst line\n\n  body"));
+        assert!(app.world.find(BufferKind::Session(group)).is_none());
+    }
+
+    #[test]
+    fn tui_chat_log_ignores_history_from_a_closed_chat_generation() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, _) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        let peer = Uuid::from_u128(17);
+        app.world.set_legacy_name(peer, "Jane", "Doe");
+        let index = app.im_buffer(peer);
+        app.switch(index);
+        app.sync_log_buffers();
+        let generation = app.log_generations[&BufferKind::Im(peer)];
+        app.close_buffer();
+        let index = app.im_buffer(peer);
+        app.sync_log_buffers();
+        assert_ne!(generation, app.log_generations[&BufferKind::Im(peer)]);
+        app.restore_chat_history(chat_log::Loaded {
+            kind: BufferKind::Im(peer),
+            generation,
+            entries: Vec::new(),
+            direct: Some(vec![chat_log::service::message::HistoryMessage {
+                message: "stale".into(),
+                is_history: true,
+                ..Default::default()
+            }]),
+        });
+        assert!(app.world.buffers[index].lines.is_empty());
+    }
+
+    #[test]
+    fn tui_chat_log_restores_history_before_live_lines_without_relogging() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, received) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        app.sync_log_buffers();
+        let generation = received
+            .try_iter()
+            .find_map(|job| match job {
+                chat_log::Job::Load {
+                    kind: BufferKind::Local,
+                    generation,
+                    ..
+                } => Some(generation),
+                _ => None,
+            })
+            .expect("nearby history request");
+        app.push_line(0, App::line("Example".into(), "live".into(), LineKind::Say, false));
+        app.restore_chat_history(chat_log::Loaded {
+            kind: BufferKind::Local,
+            generation,
+            entries: vec![chat_log::format::parse_line("[2026/01/01 12:00]  Example: earlier").unwrap()],
+            direct: None,
+        });
+        let lines = &app.world.buffers[0].lines;
+        assert_eq!(lines[0].text, "earlier");
+        assert_eq!(lines[1].text, "live");
+        assert_eq!(received.try_iter().filter(|job| matches!(job, chat_log::Job::Append(_))).count(), 1);
+    }
+
+    #[test]
+    fn tui_chat_log_records_whispers_in_viewer_format() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, received) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        let resident = Uuid::from_u128(123);
+        app.on_net(
+            NetEvent::Chat(ChatMessage {
+                region: None,
+                from_name: "Example".into(),
+                source_id: resident,
+                owner_id: resident,
+                source_type: ChatSourceType::Agent,
+                chat_type: ChatType::Whisper,
+                position: Vec3::ZERO,
+                message: "hello".into(),
+            }),
+            now,
+        );
+        let entry = received
+            .try_iter()
+            .find_map(|job| match job {
+                chat_log::Job::Append(entry) => Some(entry),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(entry.original, Some(("Example".into(), "whispers: hello".into())));
     }
 
     #[test]
@@ -4770,6 +5963,106 @@ mod tests {
         assert_eq!(app.focus, Focus::Sidebar);
         press(&mut app, KeyCode::F(3), now);
         assert_eq!(app.focus, Focus::Chat);
+    }
+
+    #[test]
+    fn tui_chat_drafts_and_history_follow_their_buffers() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        type_text(&mut app, "local draft", now);
+        app.cursor = 5;
+        let im = app.world.buffer(BufferKind::Im(Uuid::from_u128(5)), || "Bob".into());
+        app.switch(im);
+        assert!(app.input.is_empty());
+        type_text(&mut app, "im draft", now);
+        app.switch(0);
+        assert_eq!((&app.input[..], app.cursor), ("local draft", 5));
+        app.switch(im);
+        assert_eq!(app.input, "im draft");
+        app.close_buffer();
+        assert_ne!(app.input, "im draft");
+        app.switch(0);
+        assert_eq!((&app.input[..], app.cursor), ("local draft", 5));
+        let reopened = app.world.buffer(BufferKind::Im(Uuid::from_u128(5)), || "Bob".into());
+        app.switch(reopened);
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn tui_preparing_a_command_never_overwrites_a_chat_draft() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let friend = Uuid::from_u128(77);
+        let im = app.im_buffer(friend);
+        app.switch(im);
+        type_text(&mut app, "a message", now);
+        app.switch(0);
+        app.person_act(friend, PersonAct::RequestTp, now);
+        assert_eq!(app.world.buffers[app.current].kind, BufferKind::Im(friend));
+        assert_eq!(app.input, "a message");
+        app.run_action(Action::Command(Cmd::Walk), now);
+        assert_eq!(app.input, "a message");
+    }
+
+    #[test]
+    fn tui_shift_arrows_move_the_cursor_through_wrapped_input() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        app.composer_width = 6;
+        app.input = "first second third".to_owned();
+        app.cursor = "first seco".len();
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), now);
+        assert_eq!(app.cursor, "firs".len());
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now);
+        assert_eq!(app.cursor, "first seco".len());
+        app.input = "a bbbbbbbbb".into();
+        app.cursor = "a bbbb".len();
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), now);
+        assert!(app.cursor < "a ".len(), "up reaches the shorter preceding row");
+    }
+
+    #[test]
+    fn tui_dialog_defaults_declines_and_f4_preserve_the_draft() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        app.input = "draft".into();
+        app.cursor = app.input.len();
+        let sender = "127.0.0.1:1234".parse().expect("local address");
+        let menu = |buttons: &[&str]| Kind::Menu {
+            sender,
+            object: Uuid::from_u128(77),
+            channel: 42,
+            buttons: buttons.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        app.dialogs.push("test".into(), String::new(), menu(&["No", "Yes"]));
+        app.on_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+        assert!(
+            app.out
+                .iter()
+                .any(|c| matches!(c, NetCommand::ScriptDialogReply { index: 1, label, .. } if label == "Yes"))
+        );
+        assert_eq!(app.input, "draft");
+        app.dialogs.push("test".into(), String::new(), menu(&["No", "Yes"]));
+        app.on_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        assert!(
+            app.out
+                .iter()
+                .any(|c| matches!(c, NetCommand::ScriptDialogReply { index: 0, label, .. } if label == "No"))
+        );
+        app.dialogs.push("test".into(), String::new(), menu(&["A", "B"]));
+        app.on_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        assert_eq!(app.dialogs.len(), 1);
+        app.on_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), now);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+        assert!(
+            app.out
+                .iter()
+                .any(|c| matches!(c, NetCommand::ScriptDialogReply { index: 0, label, .. } if label == "A"))
+        );
+        assert_eq!(app.input, "draft");
     }
 
     #[test]

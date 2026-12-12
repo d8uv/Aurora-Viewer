@@ -4,6 +4,7 @@
 pub mod ao;
 pub mod app;
 pub mod auth;
+pub mod chat_log;
 pub mod cli;
 pub mod commands;
 pub mod composer;
@@ -18,3 +19,5 @@ pub mod rlva;
 pub mod slurl;
 pub mod ui;
 pub mod world;
+
+pub(crate) use chat_log::{atomic_file, disk_io, grids, legacy_profile, save_retry, settings};

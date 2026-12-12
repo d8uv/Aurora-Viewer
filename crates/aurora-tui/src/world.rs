@@ -29,9 +29,16 @@ use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
+pub(crate) mod chat_log {
+    #[cfg(test)]
+    pub use crate::chat_log::conversations;
+    pub use crate::chat_log::{format, names, service, store};
+}
+pub(crate) use crate::chat_log::{avatar_names as names, inventory_offers, notifications, status, teleport_invites};
+
 /// Lines kept per buffer: enough scroll-back for a scene, bounded for the
 /// Pi's dozen instances.
-const MAX_LINES: usize = 1500;
+pub(crate) const MAX_LINES: usize = 1500;
 /// CLICK_ACTION_SIT (lltool.h).
 const CLICK_ACTION_SIT: u8 = 1;
 /// CoarseLocationUpdate gives z / 4 in a byte: 255 (1020 m) means the

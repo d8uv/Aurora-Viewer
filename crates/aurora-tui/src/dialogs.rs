@@ -132,6 +132,16 @@ pub fn index_of_key(c: char) -> Option<usize> {
     }
 }
 
+/// An explicit Yes/No script menu has an unambiguous default and decline.
+pub fn yes_no(buttons: &[String]) -> Option<(usize, usize)> {
+    if buttons.len() != 2 {
+        return None;
+    }
+    let yes = buttons.iter().position(|label| label.trim().eq_ignore_ascii_case("yes"))?;
+    let no = buttons.iter().position(|label| label.trim().eq_ignore_ascii_case("no"))?;
+    Some((yes, no))
+}
+
 /// The answer chosen for a prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {

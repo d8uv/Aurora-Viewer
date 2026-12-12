@@ -3,6 +3,8 @@
 //! or a bare `Region/x/y/z` / `Region`. Coordinates default to the region's
 //! centre, as the map does.
 
+pub(crate) use crate::chat_log::links::place_link;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Slurl {
     pub region: String,

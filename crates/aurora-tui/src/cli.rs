@@ -126,7 +126,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     Ok(Parsed::Run(Box::new(out)))
 }
 
-fn grid_uri(value: String) -> String {
+pub(crate) fn grid_uri(value: String) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "agni" | "secondlife" | "second life" | "sl" | "main" | "util.agni.lindenlab.com" => aurora_net::login::SL_MAIN_GRID.to_owned(),
         "aditi" | "beta" | "secondlife_beta" | "util.aditi.lindenlab.com" => aurora_net::login::SL_BETA_GRID.to_owned(),

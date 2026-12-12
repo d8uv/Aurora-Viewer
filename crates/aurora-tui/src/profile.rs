@@ -1,6 +1,7 @@
 //! Per-instance isolation: every profile owns its data, cache and log
 //! folders and holds an exclusive lock, so a dozen instances on one machine
-//! never share a file. There is no D-Bus name, URL handler or single-instance
+//! never share mutable profile data. Opt-in conversation transcripts use
+//! desktop Aurora's per-account paths instead. There is no D-Bus name, URL handler or single-instance
 //! registration (the desktop viewer's `auroraviewer` link routing): nothing
 //! here can block another instance from starting.
 
@@ -93,10 +94,7 @@ impl Profile {
         if let Some(account) = account {
             writeln!(file, "account = \"{account}\"")?;
         }
-        writeln!(
-            file,
-            "# far = 64\n# bandwidth = 500\n# rlva = false\n# sidebar = true\n# list_names = \"legacy\"\n# keys = \"chat\"  # \"vim\" adds INSERT/NORMAL modes"
-        )
+        writeln!(file, "{}", crate::config::EXAMPLE)
     }
 
     /// `explicit` is a `--profile <path>`; otherwise `name` (the profile or
@@ -211,7 +209,7 @@ mod tests {
         let global = root.join("global");
         let data = root.join("profile");
         fs::create_dir_all(&global).unwrap();
-        fs::write(global.join("config.toml"), "far = 48\nbandwidth = 300\n").unwrap();
+        fs::write(global.join("config.toml"), "draw_distance = 48\nbandwidth_kbps = 300\n").unwrap();
         fs::write(global.join("macros.toml"), "atk = \"/3 attack\"\n").unwrap();
         let args = Args {
             profile_dir: Some(data.clone()),
@@ -223,10 +221,13 @@ mod tests {
         assert_eq!(profile.name, "jane.doe");
         assert_eq!(config.account.as_deref(), Some("jane.doe"));
         assert_eq!(config.far, 48.0);
-        assert!(data.join("config.toml").exists());
+        let stub = fs::read_to_string(data.join("config.toml")).unwrap();
+        assert!(stub.contains("# draw_distance = 64"));
+        assert!(stub.contains("# navigation_mode = \"chat\""));
+        assert!(stub.contains("# chat_log_location = "));
         assert!(Profile::start(&args, &global, || panic!("account is already configured")).is_err());
         drop(profile);
-        fs::write(data.join("config.toml"), "account = \"jane.doe\"\nfar = 32\n").unwrap();
+        fs::write(data.join("config.toml"), "account = \"jane.doe\"\ndraw_distance = 32\n").unwrap();
         fs::write(data.join("macros.toml"), "atk = \"/3 defend\"\n").unwrap();
         let (profile, config) = Profile::start(&args, &global, || panic!("do not prompt")).unwrap();
         assert_eq!(config.far, 32.0);
@@ -234,8 +235,18 @@ mod tests {
         assert_eq!(config.macros["atk"], "/3 defend");
         assert_eq!(
             fs::read_to_string(data.join("config.toml")).unwrap(),
-            "account = \"jane.doe\"\nfar = 32\n"
+            "account = \"jane.doe\"\ndraw_distance = 32\n"
         );
+        drop(profile);
+        fs::write(global.join("config.toml"), "draw_distance = 48\nnavigation_mode = \"vim\"\n").unwrap();
+        fs::write(
+            data.join("config.toml"),
+            "account = \"jane.doe\"\ndraw_distance = 96\nnavigation_mode = \"chat\"\n",
+        )
+        .unwrap();
+        let (profile, config) = Profile::start(&args, &global, || panic!("do not prompt")).unwrap();
+        assert_eq!(config.far, 96.0);
+        assert_eq!(config.keys, crate::config::Keymap::Chat);
         drop(profile);
         fs::write(data.join("config.toml"), "bad line").unwrap();
         assert!(Profile::start(&args, &global, || panic!("bad config must stop startup")).is_err());

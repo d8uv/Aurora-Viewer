@@ -20,12 +20,40 @@ use ratatui::{
 };
 use std::time::{Duration, Instant};
 
+pub(crate) mod bars {
+    pub(crate) use crate::chat_log::clock;
+}
+pub(crate) mod land {
+    include!(concat!(env!("OUT_DIR"), "/desktop_months.rs"));
+}
+
+#[cfg(test)]
+pub(crate) mod search {
+    pub fn event_hours(start: i64, minutes: u32, zone: crate::settings::ClockZone) -> String {
+        let at = |t| {
+            let local = t + super::bars::clock::offset(zone, t);
+            (local.div_euclid(86400), local.rem_euclid(86400) / 60)
+        };
+        let (day, from) = at(start);
+        let first = format!("{:02}:{:02}", from / 60, from % 60);
+        if minutes == 0 {
+            return first;
+        }
+        let (end_day, to) = at(start + i64::from(minutes) * 60);
+        let range = format!("{first}–{:02}:{:02}", to / 60, to % 60);
+        if day == end_day {
+            range
+        } else {
+            format!("{range} (+{})", end_day - day)
+        }
+    }
+}
 const RAIL_MIN_WIDTH: u16 = 100;
 const RAIL_WIDTH: u16 = 24;
 const RAIL_WIDE_MIN_WIDTH: u16 = 130;
 const RAIL_WIDE_WIDTH: u16 = 28;
 const SIDEBAR_WIDTH: u16 = 36;
-const COMPOSER_ROWS: usize = 2;
+const MAX_COMPOSER_ROWS: u16 = 8;
 
 // Aurora Viewer dark palette (docs/BRANDING.md). Main content panes keep
 // Color::Reset backgrounds so translucent terminals (like Zellij) stay
@@ -378,10 +406,13 @@ pub fn draw_with_mouse(frame: &mut Frame, app: &App, mouse: &mut MouseMap) {
         mouse.query.clone_from(query);
     }
     let area = frame.area();
+    let rows = crate::composer::rows(&app.input, usize::from(area.width.saturating_sub(2)));
+    let max_rows = area.height.saturating_sub(6).clamp(1, MAX_COMPOSER_ROWS);
+    let composer_rows = u16::try_from(rows.len()).unwrap_or(u16::MAX).clamp(1, max_rows);
     let [status, body, composer, hints] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(3),
+        Constraint::Length(composer_rows.saturating_add(1)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -463,10 +494,21 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
     let me = w.chat_name(app.agent());
     let (display, user_paren, tail) = split_speaker_name(&me);
 
-    let mut left = vec![
+    let mut left = Vec::new();
+    let mut dialog_rect = None;
+    if !app.dialogs.is_empty() {
+        let badge = format!(" {} ", tr!("tui-dialog-short", count = app.dialogs.len() as i64));
+        let width = Span::raw(&badge).width() as u16;
+        left.push(Span::styled(
+            badge,
+            Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
+        ));
+        dialog_rect = Some(Rect::new(area.x, area.y, width.min(area.width), 1));
+    }
+    left.extend([
         Span::styled(" ◈ ", Style::new().fg(VIOLET_LIGHT).bg(BAR)),
         Span::styled(display.to_owned(), Style::new().fg(INK).bg(BAR).add_modifier(Modifier::BOLD)),
-    ];
+    ]);
     if !user_paren.is_empty() {
         left.push(Span::styled(user_paren.to_owned(), Style::new().fg(MUTED).bg(BAR)));
     }
@@ -505,21 +547,6 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
             format!(" {} ", tr!("tui-status-afk")),
             Style::new().fg(ON_BRIGHT).bg(AMBER).add_modifier(Modifier::BOLD),
         ));
-    }
-
-    let mut dialog_rect = None;
-    if !app.dialogs.is_empty() {
-        left.push(Span::styled("  ", Style::new().bg(BAR)));
-        let x = area.x.saturating_add(Line::from(left.clone()).width() as u16);
-        let badge = format!(" {} ", tr!("tui-status-dialogs", count = app.dialogs.len() as i64));
-        let w = Span::raw(&badge).width() as u16;
-        left.push(Span::styled(
-            badge,
-            Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
-        ));
-        if x < area.right() {
-            dialog_rect = Some(Rect::new(x, area.y, w.min(area.right() - x), 1));
-        }
     }
 
     let mut right = vec![Span::styled(" ", Style::new().bg(BAR))];
@@ -864,60 +891,12 @@ fn draw_typing(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Wraps `text` into rows of `width` columns, and finds where `cursor`
-/// (a byte index) falls: (rows, cursor row, cursor column).
-fn wrap_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, usize, usize) {
-    let width = width.max(1);
-    let mut rows = vec![String::new()];
-    let mut col = 0;
-    let mut at = (0, 0);
-    for (i, c) in text.char_indices() {
-        if i == cursor {
-            at = (rows.len() - 1, col);
-        }
-        if c == '\n' {
-            rows.push(String::new());
-            col = 0;
-            continue;
-        }
-        let mut buf = [0; 4];
-        let w = Span::raw(&*c.encode_utf8(&mut buf)).width();
-        if col + w > width {
-            rows.push(String::new());
-            col = 0;
-            if i == cursor {
-                at = (rows.len() - 1, 0);
-            }
-        }
-        if let Some(row) = rows.last_mut() {
-            row.push(c);
-        }
-        col += w;
-    }
-    if cursor >= text.len() {
-        if col >= width {
-            rows.push(String::new());
-            col = 0;
-        }
-        at = (rows.len() - 1, col);
-    }
-    (rows, at.0, at.1)
-}
-
 fn cursor_at_column(text: &str, start: usize, end: usize, column: usize) -> usize {
-    let mut x = 0;
-    for (offset, ch) in text[start..end].char_indices() {
-        let w = Span::raw(ch.to_string()).width();
-        if x + w > column {
-            return start + offset;
-        }
-        x += w;
-    }
-    end
+    crate::composer::at_column(text, &(start..end), column)
 }
 
 fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap) {
-    let [head, input] = Layout::vertical([Constraint::Length(1), Constraint::Length(COMPOSER_ROWS as u16)]).areas(area);
+    let [head, input] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     // Only the vim keymap has modes to name.
     let mode = (app.config.keys == Keymap::Vim).then(|| match app.mode {
         Mode::Insert => (tr!("tui-insert"), Style::new().fg(ON_BRIGHT).bg(TEAL)),
@@ -979,12 +958,13 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap)
     let field_style = Style::new().bg(FIELD).fg(INK);
     frame.render_widget(Block::new().style(field_style), input);
     let width = usize::from(input.width.saturating_sub(2));
-    let (rows, row, col) = wrap_input(&app.input, app.cursor, width);
-    let first = row.saturating_sub(COMPOSER_ROWS - 1);
-    let mut start = 0;
-    for (i, text) in rows.iter().enumerate() {
-        let end = start + text.len();
-        if i >= first && i < first + COMPOSER_ROWS {
+    let rows = crate::composer::rows(&app.input, width);
+    let row = crate::composer::cursor_row(&rows, app.cursor);
+    let col = crate::composer::column(&app.input, rows[row].start, app.cursor);
+    let visible = usize::from(input.height);
+    let first = row.saturating_sub(visible.saturating_sub(1));
+    for (i, range) in rows.iter().enumerate() {
+        if i >= first && i < first + visible {
             let rect = Rect::new(
                 input.x.saturating_add(2),
                 input.y + (i - first) as u16,
@@ -992,9 +972,14 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap)
                 1,
             )
             .intersection(input);
-            mouse.add(rect, Target::Input { start, end });
+            mouse.add(
+                rect,
+                Target::Input {
+                    start: range.start,
+                    end: range.end,
+                },
+            );
         }
-        start = end + usize::from(app.input.as_bytes().get(end) == Some(&b'\n'));
     }
     let prompt_style = Style::new()
         .fg(if typing { VIOLET_LIGHT } else { MUTED_DIM })
@@ -1005,18 +990,18 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, mouse: &mut MouseMap)
         .iter()
         .enumerate()
         .skip(first)
-        .take(COMPOSER_ROWS)
+        .take(visible)
         .map(|(i, r)| {
             let text = if placeholder && i == 0 {
                 Span::styled(tr!("tui-composer-hint"), Style::new().fg(MUTED_DIM).bg(FIELD))
             } else {
-                Span::styled(r.clone(), field_style)
+                Span::styled(app.input[r.clone()].to_owned(), field_style)
             };
             Line::from(vec![Span::styled(if i == 0 { "❯ " } else { "  " }, prompt_style), text])
         })
         .collect();
     frame.render_widget(Paragraph::new(shown).style(field_style), input);
-    if typing && app.overlay == Overlay::None && !app.searching {
+    if typing && app.overlay == Overlay::None && !app.searching && input.height > 0 && input.width > 0 {
         let x = input.x + 2 + u16::try_from(col).unwrap_or(0);
         let y = input.y + u16::try_from(row - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x.min(input.right().saturating_sub(1)), y));
@@ -2111,10 +2096,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
         .map(|l| Line::styled(l.to_owned(), Style::new().fg(INK)))
         .collect();
     let hint = match &prompt.kind {
-        Kind::Menu { .. } => tr!("tui-menu-hint"),
+        Kind::Menu { buttons, .. } if dialogs::yes_no(buttons).is_some() => tr!("tui-yes-no-menu-hint"),
+        Kind::Menu { .. } => tr!("tui-menu-default-hint"),
         Kind::TextBox { .. } => tr!("tui-textbox-hint"),
-        Kind::Url { .. } => tr!("tui-url-actions-hint"),
-        _ => tr!("tui-prompt-hint"),
+        Kind::Url { .. } => tr!("tui-url-default-hint"),
+        _ => tr!("tui-prompt-default-hint"),
     };
     let title = format!("{} ({}/{})", prompt.title, index + 1, app.dialogs.len());
     let width = frame.area().width.saturating_sub(4).min(72);
@@ -2142,6 +2128,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
                     .split(Rect::new(controls.x, controls.y + y as u16, controls.width, 1).intersection(controls));
                 for (col, i) in row.into_iter().enumerate() {
                     let hk = dialogs::hotkey(i);
+                    let default = dialogs::yes_no(buttons).map_or(0, |(yes, _)| yes) == i;
                     let lbl = truncate_display(&buttons[i], usize::from(cols[col].width).saturating_sub(5));
                     frame.render_widget(
                         Paragraph::new(Line::from(vec![
@@ -2149,7 +2136,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
                                 format!(" {hk} "),
                                 Style::new().fg(ON_ACCENT).bg(VIOLET).add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled(format!(" {lbl} "), Style::new().fg(INK).bg(RAISED)),
+                            Span::styled(
+                                format!(" {lbl} "),
+                                Style::new()
+                                    .fg(if default { ON_ACCENT } else { INK })
+                                    .bg(if default { VIOLET } else { RAISED }),
+                            ),
                         ]))
                         .style(Style::new().bg(RAISED)),
                         cols[col],
@@ -2180,9 +2172,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
             controls,
             mouse,
             &[
-                ("y", tr!("tui-url-open"), KeyCode::Char('y'), true),
+                ("↵/y", tr!("tui-url-open"), KeyCode::Char('y'), true),
                 ("c", tr!("tui-url-copy"), KeyCode::Char('c'), false),
-                ("n", tr!("tui-no"), KeyCode::Char('n'), false),
+                ("Esc/n", tr!("tui-no"), KeyCode::Char('n'), false),
             ],
         ),
         _ => draw_modal_actions(
@@ -2190,8 +2182,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, id: u64, text: &str, mouse: &mut Mo
             controls,
             mouse,
             &[
-                ("y", tr!("tui-yes"), KeyCode::Char('y'), true),
-                ("n", tr!("tui-no"), KeyCode::Char('n'), false),
+                ("↵/y", tr!("tui-yes"), KeyCode::Char('y'), true),
+                ("Esc/n", tr!("tui-no"), KeyCode::Char('n'), false),
             ],
         ),
     }
@@ -2366,6 +2358,8 @@ mod tests {
         let mut mouse = MouseMap::default();
         let now = Instant::now();
         let index = app.world.buffer(BufferKind::Im(uuid::Uuid::from_u128(77)), || "Friend".into());
+        app.input = "local draft".into();
+        app.cursor = app.input.len();
         render_mouse(&app, &mut mouse, 120, 24);
         mouse_event(
             &mut mouse,
@@ -2375,6 +2369,27 @@ mod tests {
             now,
         );
         assert_eq!(app.current, index);
+        assert!(app.input.is_empty());
+        app.input = "IM draft".into();
+        app.cursor = app.input.len();
+        render_mouse(&app, &mut mouse, 120, 24);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Buffer(0),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.input, "local draft");
+        render_mouse(&app, &mut mouse, 120, 24);
+        mouse_event(
+            &mut mouse,
+            &mut app,
+            Target::Buffer(index),
+            MouseEventKind::Down(MouseButton::Left),
+            now,
+        );
+        assert_eq!(app.input, "IM draft");
         mouse_event(&mut mouse, &mut app, Target::Transcript, MouseEventKind::ScrollUp, now);
         assert!(app.scroll > 0);
         mouse_event(&mut mouse, &mut app, Target::Transcript, MouseEventKind::ScrollDown, now);
@@ -2453,6 +2468,26 @@ mod tests {
         mouse.on_mouse(&mut app, event, Instant::now());
         assert_eq!(app.cursor, 0);
         assert_eq!(cursor_at_column("abc", 0, 3, 10), 3);
+    }
+
+    #[test]
+    fn tui_composer_expands_and_keeps_each_visible_row_clickable() {
+        let mut app = app();
+        app.input = "one\ntwo\nthree\nfour".into();
+        app.cursor = app.input.len();
+        let mut mouse = MouseMap::default();
+        render_mouse(&app, &mut mouse, 80, 24);
+        let inputs: Vec<_> = mouse
+            .targets
+            .iter()
+            .filter(|(_, target)| matches!(target, Target::Input { .. }))
+            .collect();
+        assert_eq!(inputs.len(), 4);
+        let out = screen(80, 24, &app);
+        assert!(out.contains("one") && out.contains("four"), "{out}");
+        for (width, height) in [(1, 1), (12, 5), (30, 12)] {
+            render_mouse(&app, &mut mouse, width, height);
+        }
     }
 
     #[test]
@@ -2632,27 +2667,6 @@ mod tests {
         assert_eq!(app.pick, Some(Row::Friend(friend)));
     }
 
-    #[test]
-    fn tui_wrap_input_places_cursor() {
-        let (rows, row, col) = wrap_input("hello world", 11, 5);
-        assert_eq!(rows, ["hello", " worl", "d"]);
-        assert_eq!((row, col), (2, 1));
-        let (rows, row, col) = wrap_input("ab\ncd", 3, 10);
-        assert_eq!(rows, ["ab", "cd"]);
-        assert_eq!((row, col), (1, 0));
-        let (_, row, col) = wrap_input("abcde", 5, 5);
-        assert_eq!((row, col), (1, 0));
-        let (_, row, col) = wrap_input("", 0, 5);
-        assert_eq!((row, col), (0, 0));
-    }
-
-    #[test]
-    fn tui_wrap_input_wide_chars() {
-        let (rows, row, col) = wrap_input("日本語", "日本".len(), 4);
-        assert_eq!(rows, ["日本", "語"]);
-        assert_eq!((row, col), (1, 0));
-    }
-
     fn screen(width: u16, height: u16, app: &crate::app::App) -> String {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("test backend");
         terminal.draw(|frame| draw(frame, app)).expect("draw");
@@ -2694,6 +2708,8 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
         app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), now);
         assert_eq!(app.current, 1);
+        assert!(app.input.is_empty());
+        app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), now);
         assert_eq!(app.input, "a draft");
 
         let mut vim = App::new(&crate::login::offline(), crate::config::Config::default(), false, now);

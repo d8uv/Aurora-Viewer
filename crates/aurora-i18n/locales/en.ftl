@@ -17,7 +17,7 @@ tui-walk-started = Walking to { $name }. Esc or /stop cancels.
 tui-walk-arrived = Walk finished.
 tui-walk-cancelled = Walk canceled.
 tui-walk-blocked = Walk stopped: no progress or a different floor. Request a teleport instead.
-tui-walk-unavailable = Walk to requires standing on the ground and a precisely located person within 20 m on the same floor.
+tui-walk-unavailable-100 = Walk to requires standing on the ground and a precisely located person within 100 m on the same floor.
 tui-action-send = Send
 tui-yes = Yes
 tui-no = No
@@ -51,15 +51,15 @@ tui-help =
     Each username profile has its own config.toml; CLI options take precedence.
 tui-help-keys =
     Type to chat. A line that starts with / is a command: a menu lists them as you type.
-    Enter sends    Up/Down sent history    PageUp/PageDown scroll    Tab completes a name or command
+    Enter sends    Shift+Up/Down moves through input    Up/Down sent history    Tab completes
     /w whisper  /s shout  /me or : emote  /3 text on channel 3  // the last channel
-    Ctrl+Space or F2 palette    F1 this help    F3 sidebar    Esc backs out
+    Ctrl+Space or F2 palette    F1 help    F3 sidebar    F4 dialogs    Esc backs out
     Alt+1-9 chat number    Alt+a next unread    F5/F6 previous/next chat
     Sidebar: Up/Down choose, Left/Right tab, Enter acts (a person opens a menu), Esc returns to typing
     Ctrl+C twice: log out and quit
     Mouse: click chats, tabs, rows and buttons; the wheel scrolls; click Send or press Enter
 tui-help-keys-vim =
-    Vim keys (keys = "vim"): Esc leaves typing for NORMAL, i or Enter comes back.
+    Vim keys (navigation_mode = "vim"): Esc leaves typing for NORMAL, i or Enter comes back.
     NORMAL: 1-9 chat  [ ] previous/next  Tab unread  j/k g/G scroll  / search  c close
       r radar  f friends  a go  p inspect  s sidebar  o outfits  d dialogs  x stand  z AFK  ? help
       n/N animation  A AO  S AO sits  C cycle    in the sidebar: j/k g/G h/l Enter m $ w t T
@@ -78,9 +78,9 @@ tui-ao-previous = Previous
 tui-ao-next = Next
 tui-status-afk = AFK
 tui-status-offline = OFFLINE
-tui-status-dialogs = { $count ->
-    [one] { $count } dialog
-   *[other] { $count } dialogs
+tui-dialog-short = { $count ->
+    [one] F4: { $count } dialog
+   *[other] F4: { $count } dialogs
     }
 tui-dialog-waiting = { $count ->
     [one] { $count } dialog waiting: Esc then d opens it
@@ -115,9 +115,10 @@ tui-region-restart = The region restarts in { $seconds ->
     }.
 tui-dialog-from = { $object } (owned by { $owner })
 tui-url-open = Open link
-tui-url-actions-hint = y opens, c copies, n declines, x ignores, Esc keeps it for later
+tui-url-default-hint = Enter opens, c copies, Esc declines, x ignores
 tui-url-copy = Copy link
 tui-url-copy-failed = Could not send the link to the terminal clipboard: { $reason }
+tui-chat-log-failed = Chat logging stopped because a transcript could not be saved.
 tui-url-invalid = Only HTTP and HTTPS links without control characters can be opened.
 tui-url-open-failed = Could not open { $url }: { $reason }
 tui-question = A script asks to: { $permissions }
@@ -147,9 +148,10 @@ tui-kind-buffer = Chat
 tui-palette = Palette
 tui-palette-hint = Type to filter, Up/Down select, Enter runs, Esc closes
 tui-no-match = No match.
-tui-menu-hint = 1-9, 0, a, b choose; x ignores; Esc keeps it for later
+tui-menu-default-hint = Enter selects default; 1-9, 0, a, b choose; Esc keeps it for later
+tui-yes-no-menu-hint = Enter yes; Esc no; 1-9 choose; x ignores
 tui-textbox-hint = Enter sends, Esc keeps it for later
-tui-prompt-hint = y yes, n no, x ignore, Esc keeps it for later
+tui-prompt-default-hint = Enter or y yes; Esc or n no; x ignore
 tui-tab-radar = Radar
 tui-tab-inspect = Inspect
 tui-inspect-hint = j/k scroll, m IM, $ pay, w walk to, t offer TP, T request TP, Esc closes/stops walking
@@ -195,8 +197,9 @@ tui-usage-tpoffer = Usage: /tpoffer message, in an IM
 tui-help-commands = Commands
 tui-help-hint = Up/Down scroll, Esc closes
 tui-composer-hint = Type to chat · / for commands · F1 help
-tui-navigation-hints = F1 Help · F2 Search · F3 Sidebar · F5/F6 Chats · Alt+1–9 Chat
-tui-navigation-hints-compact = F1 Help · F2 Search · F3 Sidebar · F5/F6 Chats
+tui-draft-preserved = Your draft was kept. Finish or clear it before starting that command.
+tui-navigation-hints = F1 Help · F2 Search · F3 Sidebar · F4 Dialogs · F5/F6 Chats · Alt+1–9 Chat
+tui-navigation-hints-compact = F1 Help · F2 Search · F3 Sidebar · F4 Dialogs · F5/F6 Chats
 tui-navigation-hints-minimal = F1 Help · F3 Sidebar · F5/F6
 tui-sidebar-focus-hint = F3 focus sidebar
 tui-sidebar-vim-hint = Enter open · j/k select · h/l tabs

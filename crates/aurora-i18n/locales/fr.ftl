@@ -17,7 +17,7 @@ tui-walk-started = En marche vers { $name }. Échap ou /stop annule.
 tui-walk-arrived = Marche terminée.
 tui-walk-cancelled = Marche annulée.
 tui-walk-blocked = Marche arrêtée : aucun progrès ou étage différent. Demandez plutôt une téléportation.
-tui-walk-unavailable = Il faut être debout au sol et une personne localisée précisément à moins de 20 m au même étage.
+tui-walk-unavailable-100 = Il faut être debout au sol et une personne localisée précisément à 100 m ou moins, au même étage.
 tui-action-send = Envoyer
 tui-yes = Oui
 tui-no = Non
@@ -51,15 +51,15 @@ tui-help =
     Chaque profil de compte a son config.toml ; les options en ligne de commande priment.
 tui-help-keys =
     Écrivez pour discuter. Une ligne qui commence par / est une commande : un menu les liste pendant la saisie.
-    Entrée envoie    Haut/Bas historique    PageUp/PageDown défile    Tab complète un nom ou une commande
+    Entrée envoie    Maj+Haut/Bas déplace le curseur    Haut/Bas historique    Tab complète
     /w chuchoter  /s crier  /me ou : émote  /3 texte sur le canal 3  // dernier canal
-    Ctrl+Espace ou F2 palette    F1 cette aide    F3 panneau    Échap revient en arrière
+    Ctrl+Espace ou F2 palette    F1 aide    F3 panneau    F4 dialogues    Échap revient en arrière
     Alt+1-9 numéro de discussion    Alt+a prochaine non lue    F5/F6 discussion précédente/suivante
     Panneau : Haut/Bas choisit, Gauche/Droite onglet, Entrée agit (une personne ouvre un menu), Échap revient à la saisie
     Ctrl+C deux fois : se déconnecter et quitter
     Souris : cliquer sur discussions, onglets, lignes et boutons ; la molette défile ; Envoyer ou Entrée
 tui-help-keys-vim =
-    Touches vim (keys = "vim") : Échap quitte la saisie pour NORMAL, i ou Entrée y revient.
+    Touches vim (navigation_mode = "vim") : Échap quitte la saisie pour NORMAL, i ou Entrée y revient.
     NORMAL : 1-9 discussion  [ ] précédente/suivante  Tab non lue  j/k g/G défile  / recherche  c ferme
       r radar  f amis  a aller  p profil  s panneau  o tenues  d dialogues  x se lever  z absent  ? aide
       n/N animation  A AO  S AO assis  C cycle    dans le panneau : j/k g/G h/l Entrée m $ w t T
@@ -78,9 +78,9 @@ tui-ao-previous = Précédente
 tui-ao-next = Suivante
 tui-status-afk = ABSENT
 tui-status-offline = HORS LIGNE
-tui-status-dialogs = { $count ->
-    [one] { $count } dialogue
-   *[other] { $count } dialogues
+tui-dialog-short = { $count ->
+    [one] F4 : { $count } dialogue
+   *[other] F4 : { $count } dialogues
     }
 tui-dialog-waiting = { $count ->
     [one] { $count } dialogue en attente : Échap puis d l’ouvre
@@ -115,9 +115,10 @@ tui-region-restart = La région redémarre dans { $seconds ->
     }.
 tui-dialog-from = { $object } (appartient à { $owner })
 tui-url-open = Ouvrir le lien
-tui-url-actions-hint = y ouvre, c copie, n refuse, x ignore, Échap garde pour plus tard
+tui-url-default-hint = Entrée ouvre, c copie, Échap refuse, x ignore
 tui-url-copy = Copier le lien
 tui-url-copy-failed = Impossible d’envoyer le lien au presse-papiers du terminal : { $reason }
+tui-chat-log-failed = L’enregistrement des conversations s’est arrêté : impossible d’écrire une transcription.
 tui-url-invalid = Seuls les liens HTTP et HTTPS sans caractères de contrôle peuvent être ouverts.
 tui-url-open-failed = Impossible d’ouvrir { $url } : { $reason }
 tui-question = Un script demande à : { $permissions }
@@ -147,9 +148,10 @@ tui-kind-buffer = Discussion
 tui-palette = Palette
 tui-palette-hint = Tapez pour filtrer, Haut/Bas choisit, Entrée exécute, Échap ferme
 tui-no-match = Aucun résultat.
-tui-menu-hint = 1-9, 0, a, b choisit ; x ignore ; Échap le garde pour plus tard
+tui-menu-default-hint = Entrée choisit par défaut ; 1-9, 0, a, b choisit ; Échap garde pour plus tard
+tui-yes-no-menu-hint = Entrée oui ; Échap non ; 1-9 choisit ; x ignore
 tui-textbox-hint = Entrée envoie, Échap le garde pour plus tard
-tui-prompt-hint = y oui, n non, x ignore, Échap le garde pour plus tard
+tui-prompt-default-hint = Entrée ou y oui ; Échap ou n non ; x ignore
 tui-tab-radar = Radar
 tui-tab-inspect = Profil
 tui-inspect-hint = j/k défile, m IM, $ payer, w marcher vers, t propose TP, T demande TP, Échap ferme/arrête la marche
@@ -195,8 +197,9 @@ tui-usage-tpoffer = Utilisation : /tpoffer message, dans un IM
 tui-help-commands = Commandes
 tui-help-hint = Haut/Bas défile, Échap ferme
 tui-composer-hint = Écrivez pour discuter · / pour les commandes · F1 aide
-tui-navigation-hints = F1 Aide · F2 Recherche · F3 Panneau · F5/F6 Chats · Alt+1–9 Chat
-tui-navigation-hints-compact = F1 Aide · F2 Recherche · F3 Panneau · F5/F6 Chats
+tui-draft-preserved = Votre brouillon a été conservé. Terminez-le ou effacez-le avant de lancer cette commande.
+tui-navigation-hints = F1 Aide · F2 Recherche · F3 Panneau · F4 Dialogues · F5/F6 Chats · Alt+1–9 Chat
+tui-navigation-hints-compact = F1 Aide · F2 Recherche · F3 Panneau · F4 Dialogues · F5/F6 Chats
 tui-navigation-hints-minimal = F1 Aide · F3 Panneau · F5/F6
 tui-sidebar-focus-hint = F3 activer le panneau
 tui-sidebar-vim-hint = Entrée ouvrir · j/k choix · h/l onglets

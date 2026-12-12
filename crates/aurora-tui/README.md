@@ -73,6 +73,11 @@ Command buttons act on the selected person when clicked; when typed, `/walk`,
 `/who`, `/im` and `/pay` take a name. `/tprequest` is typed in that person's
 IM, while `/tpoffer` takes a UUID outside an IM.
 
+Each chat keeps its own unsent draft, cursor and sent history until it is
+closed. The composer grows as you type (up to eight rows, depending on pane
+height), wraps at word boundaries and scrolls to the cursor. `Shift+Up` and
+`Shift+Down` move through wrapped lines, as in WeeChat.
+
 Every action is a command with a name, so the three ways cannot drift apart:
 `/help` lists them (`F1`), `/help pay` describes one, and the palette shows
 each command's typed form beside its description.
@@ -81,9 +86,10 @@ each command's typed form beside its description.
 |---|---|
 | `Enter` | send (`Alt+Enter` or `Shift+Enter`: new line) |
 | `Up`/`Down`, `PageUp`/`PageDown` | sent history, scroll back |
+| `Shift+Up`/`Shift+Down` | move between wrapped input lines |
 | `Tab` | complete a command or a nearby name |
 | `Esc` | back out: hide a menu, close a window, stop walking, clear a search, leave the sidebar |
-| `F1` / `F2` / `F3` | help / palette / sidebar focus |
+| `F1` / `F2` / `F3` / `F4` | help / palette / sidebar focus / pending dialogs |
 | `Alt+1`–`Alt+9`, `Alt+a`, `F5`/`F6` | chat number, next unread chat, previous/next chat |
 | `Ctrl+C` twice | log out and quit |
 
@@ -115,7 +121,7 @@ accepts the UUID first, as Firestorm's `/offertp` does). Not ported yet:
 alias.
 
 The old vim-style keys are still there for those who want them: set
-`keys = "vim"` in `config.toml` (see Configuration). Esc then leaves typing
+`navigation_mode = "vim"` in `config.toml` (see Configuration). Esc then leaves typing
 for NORMAL, where single letters run commands as before (`i` or `Enter`
 types again, `?` lists the keys), and the mode shows beside the composer.
 The chords above work in both keymaps. The default keymap binds nothing that
@@ -155,12 +161,12 @@ on the selected line for screen readers.
 **Walk to** (in a person's menu, the **/walk** button, or `/walk name`)
 is a separate alternative when teleport routing sends you to a landing zone.
 It uses ordinary simulator movement, never overrides parcel access or routing.
-The person must have a precise object-update position within **20 m** (not
+The person must have a precise object-update position within **100 m** (not
 just a coarse radar position), and you must be standing on the same floor
 (at most 2 m height difference), not sitting, flying or AFK. It walks to a
 fixed spot 1.5 m in front of them and stops within 0.8 m, facing them.
 **Esc** or `/stop` cancels; sitting, AFK, a teleport or a region change also
-cancels. No progress for 3 seconds, a different floor, or 30 seconds total
+cancels. No progress for 3 seconds, a different floor, or 120 seconds total
 stops the attempt with a message. There is no obstacle pathfinding: walls
 may block it. Requesting a teleport from someone in the scene remains the
 simplest workaround. Walk to still needs human grid testing.
@@ -182,20 +188,25 @@ Mouse support is enabled automatically:
   Hold Shift for your terminal's native text selection/copy (depending on
   the terminal and Zellij mouse settings).
 
-Posts longer than 1023 UTF-8 bytes are split transparently on sentence or
+Nearby and group posts longer than 1023 UTF-8 bytes are split on sentence or
 word boundaries (never inside a character), with `...` continuation markers
 and a 375 ms pause between parts. An emote keeps its `/me` on every part.
+Direct IMs use Aurora Viewer's transport splitter without added markers, so
+its Chat Service history can reconcile the packets with a single logged post.
 There is no byte or split counter in the composer.
 Chat and system-message timestamps use SLT (`America/Los_Angeles`), including
 Pacific daylight-saving transitions, regardless of the host's time zone.
 
 Script dialogs, text boxes, link requests, permission requests, inventory offers and
 teleport lures are queued. They never take the keyboard while the composer
-holds text: the status bar shows how many are waiting; click it or type `/dialogs` to open the oldest. In a
+holds text: the status bar shows how many are waiting; click it, press `F4` or type `/dialogs` to open the oldest. In a
 dialog, `1`–`9`, `0`, `a`, `b` pick buttons laid out as Second Life does
-(three columns, bottom to top); `Esc` puts it back in the queue.
+(three columns, bottom to top); `Enter` chooses the highlighted default.
+For explicit Yes/No menus and confirmation prompts, `Enter` means yes and `Esc`
+means no. For other script menus and text boxes, `Esc` keeps the prompt for later.
 Link requests show the message and URL; `y` or **Open link** opens an
-HTTP(S) URL on the machine running the viewer, and `n` declines. `c` or
+HTTP(S) URL on the machine running the viewer (`Enter` also opens), and `n` or
+`Esc` declines. `c` or
 **Copy link** sends the URL to the terminal clipboard using OSC 52 without
 closing the request. This works over SSH when Zellij and the local terminal
 allow clipboard writes; some terminals disable or ask permission for them.
@@ -207,27 +218,58 @@ Opening never happens without your confirmation.
 
 ```toml
 account = "jane.resident"
-far = 48
-bandwidth = 300
-rlva = false
-split_delay_ms = 375
-sidebar = true
-keys = "chat"          # "chat" (default, no modes) or "vim" (INSERT/NORMAL modes)
-list_names = "legacy"  # "legacy" (default), "username", "display" or "complete"
+grid = "agni"                # "aditi" or a custom login URL also work
+draw_distance = 64          # metres
+bandwidth_kbps = 500
+enable_rlva = false
+message_split_delay_ms = 375
+show_sidebar = true
+navigation_mode = "chat"    # "chat" (no modes) or "vim" (INSERT/NORMAL modes)
+list_name_format = "legacy" # "legacy", "username", "display" or "complete"
+keyword_alerts = "auto"     # "off", or e.g. "dragon, roleplay"
+save_chat_logs = false      # local chat, IMs and groups
+# chat_log_location = "/path/to/accounts"
 
-[afk]
-minutes = 15           # automatic AFK after this idle time (0: never)
-reply = "Away from keyboard, back soon."
+[away]
+idle_minutes = 15           # automatic away status (0: never)
+auto_reply = "Away from keyboard, back soon."
 
 # Terminal bell (\x07): Zellij marks the tab.
 [bell]
 enabled = true
-im = true
-dialog = true
-lure = true
-local_when_afk = true
-mention = true
+instant_messages = true
+dialogs = true
+teleport_offers = true
+local_chat_while_away = true
+keyword_alerts = true
 ```
+
+Old short names are no longer read; use the names above. Profile settings
+override global settings. New profile stubs
+list every setting, including `chat_log_location`; existing files are never
+rewritten.
+
+`keyword_alerts = "auto"` alerts on your names as before; `"off"` disables keyword
+alerts. A comma-separated list replaces automatic name matching and matches
+case-insensitive substrings in nearby and group chat. Direct IM notifications
+still follow `bell.instant_messages`. `bell.keyword_alerts` controls the keyword bell.
+
+When `save_chat_logs = true`, Aurora Chat uses Aurora Viewer's default accounts
+directory, not the TUI profile: on Linux,
+`~/.config/auroraviewer/accounts/<account-id>/chat_logs/<grid>/`.
+`chat_log_location` overrides the accounts root, with the same meaning as
+Aurora Viewer's transcript-location setting. Use the same value in both
+viewers when the desktop viewer uses a custom location. Existing legacy
+account folders use upstream's shared-folder placement and naming rules;
+their `conversation.log` is left untouched.
+
+Opening an IM automatically restores recent history using Aurora's own
+plaintext/Chat Service stitcher. New messages append using its logger and
+update the conversation index in Aurora-owned folders. Chat Service archives
+remain in Aurora's default per-account settings directory, independently of
+the selected transcript location, exactly as on desktop. Switch viewers
+after a clean exit so queued writes finish. These files contain private
+conversations; protect the folder. Logging remains off by default.
 
 `~/.config/aurora-tui/macros.toml` maps `/alias` to a line:
 
@@ -240,8 +282,9 @@ heal = "/3 heal"
 
 Each profile has its own `~/.local/share/aurora-tui/<profile>/` (inventory
 cache, log, `instance.lock`) and `~/.cache/aurora-tui/<profile>/`. A second
-instance of the same profile is refused; different profiles never share a
-file. The desktop viewer's single-instance D-Bus name, `auroraviewer://`
+instance of the same profile is refused. Opt-in conversation transcripts and
+Chat Service archives deliberately share desktop Aurora's per-account files;
+other profile data stays isolated. The desktop viewer's single-instance D-Bus name, `auroraviewer://`
 link handler and `~/.local/share/auroraviewer` folders are never touched, so
 twelve clients start independently of each other and of a running desktop
 viewer.

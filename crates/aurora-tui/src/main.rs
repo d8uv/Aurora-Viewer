@@ -2,7 +2,7 @@ use aurora_i18n::tr;
 use aurora_net::{AssetConnections, NetClient};
 use aurora_tui::{
     app::App,
-    auth,
+    auth, chat_log,
     cli::{self, Parsed},
     login,
     profile::Profile,
@@ -73,6 +73,14 @@ fn run() -> io::Result<()> {
     if let Some(kbps) = args.bandwidth {
         config.bandwidth = kbps;
     }
+    let grid = if args.offline {
+        "offline".to_owned()
+    } else {
+        args.grid
+            .clone()
+            .or_else(|| config.grid.clone())
+            .unwrap_or_else(|| aurora_net::login::SL_MAIN_GRID.to_owned())
+    };
     let rlva = args.rlva || config.rlva;
     log::info!(
         "aurora-tui {} profile {} ({})",
@@ -84,32 +92,53 @@ fn run() -> io::Result<()> {
     let (net, login) = if args.offline {
         (None, Arc::new(login::offline()))
     } else {
+        chat_log::begin_clock();
         login::prepare();
         let net = NetClient::new(AssetConnections::Limited).map_err(io::Error::other)?;
         net.set_bandwidth(config.bandwidth);
-        let grid = args
-            .grid
-            .clone()
-            .or_else(|| config.grid.clone())
-            .unwrap_or_else(|| aurora_net::login::SL_MAIN_GRID.to_owned());
         let account = config.account.clone();
         let start = login::start_location(&args.location).map_err(io::Error::other)?;
         let login = login::run(&net, &grid, account, start)?;
         (Some(net), login)
     };
     let now = Instant::now();
+    if !args.offline {
+        chat_log::login_clock(&login.raw);
+    }
     let mut app = App::new(&login, config, rlva, now);
+    let chat_log = if app.config.chat_log {
+        let accounts = chat_log::desktop_accounts();
+        let selected = app.config.chat_log_location.as_deref().map(std::path::Path::new);
+        let writer = chat_log::Writer::start(
+            &accounts,
+            selected,
+            app.agent(),
+            &login.first_name,
+            &login.last_name,
+            &chat_log::grid_name(&grid, args.offline),
+        )?;
+        app.chat_log = Some(writer.sender.clone());
+        Some(writer)
+    } else {
+        None
+    };
+    let log_errors = chat_log.as_ref().map_or_else(never, |writer| writer.errors.clone());
+    let log_loaded = chat_log.as_ref().map_or_else(never, |writer| writer.loaded.clone());
+    let log_requests = chat_log.as_ref().map_or_else(never, |writer| writer.requests.clone());
+    app.sync_log_buffers();
     app.offline = net.is_none();
     if app.offline {
         app.world.system(tr!("tui-offline-preview"), app.current);
     }
 
     let mut terminal = ratatui::try_init()?;
-    let result =
-        execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture).and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref()));
+    let result = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)
+        .and_then(|()| event_loop(&mut terminal, &mut app, net.as_ref(), log_errors, log_loaded, log_requests));
     let paste_result = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     let restore_result = ratatui::try_restore();
-    let errors: Vec<_> = [result, paste_result, restore_result]
+    app.chat_log = None;
+    let log_result = chat_log.map_or(Ok(()), chat_log::Writer::finish);
+    let errors: Vec<_> = [result, paste_result, restore_result, log_result]
         .into_iter()
         .filter_map(Result::err)
         .map(|error| error.to_string())
@@ -161,7 +190,14 @@ fn copy_url(out: &mut impl Write, url: &str) -> io::Result<()> {
     execute!(out, CopyToClipboard::to_clipboard_from(url))
 }
 
-fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Option<&NetClient>) -> io::Result<()> {
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    net: Option<&NetClient>,
+    mut log_errors: crossbeam_channel::Receiver<()>,
+    mut log_loaded: crossbeam_channel::Receiver<chat_log::Loaded>,
+    mut log_requests: crossbeam_channel::Receiver<aurora_net::NetCommand>,
+) -> io::Result<()> {
     let (input_tx, input_rx) = unbounded();
     let (url_tx, url_rx) = unbounded();
     // crossterm's read blocks: the thread sleeps until a key, a paste or a
@@ -183,6 +219,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
     while !app.quit {
         let now = Instant::now();
         if app.dirty && now >= last_draw + MIN_FRAME {
+            app.composer_width = usize::from(terminal.size()?.width.saturating_sub(2)).max(1);
             terminal.draw(|frame| ui::draw_with_mouse(frame, app, &mut mouse))?;
             app.dirty = false;
             last_draw = now;
@@ -229,10 +266,24 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, net: Optio
                     app.url_open_failed(&url, &reason);
                 }
             },
+            recv(log_errors) -> _ => {
+                app.chat_log_failed();
+                log_errors = never();
+            },
+            recv(log_loaded) -> result => match result {
+                Ok(loaded) => app.restore_chat_history(loaded),
+                Err(_) => log_loaded = never(),
+            },
+            recv(log_requests) -> request => match request {
+                Ok(aurora_net::NetCommand::RequestNames(ids)) => { for id in ids { app.world.ask_name(id); } },
+                Ok(request) => app.out.push(request),
+                Err(_) => log_requests = never(),
+            },
             recv(after(wait)) -> _ => {}
         }
         let now = Instant::now();
         app.tick(now);
+        app.sync_log_buffers();
         if now >= next_tick {
             next_tick = now + TICK;
             let clock = aurora_tui::world::clock();

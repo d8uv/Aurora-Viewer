@@ -17,7 +17,7 @@ tui-walk-started = { $name } へ歩いて移動します。Esc または /stop �
 tui-walk-arrived = 歩行が完了しました。
 tui-walk-cancelled = 歩行を中止しました。
 tui-walk-blocked = 進めないか階が異なるため停止しました。代わりにテレポートを頼んでください。
-tui-walk-unavailable = 地上で立っていて、同じ階の２０ｍ以内に正確な位置が分かる相手が必要です。
+tui-walk-unavailable-100 = 地上で立っていて、同じ階の１００ｍ以内に正確な位置が分かる相手が必要です。
 tui-action-send = 送信
 tui-yes = はい
 tui-no = いいえ
@@ -51,15 +51,15 @@ tui-help =
     アカウントごとの config.toml が共通設定を上書きし、コマンドラインの指定が優先されます。
 tui-help-keys =
     入力するとチャットになります。/ で始まる行はコマンドです。入力中に開くメニューに一覧が出ます。
-    Enter 送信    Up/Down 送信履歴    PageUp/PageDown スクロール    Tab 名前やコマンドを補完
+    Enter 送信    Shift+Up/Down 入力内の移動    Up/Down 送信履歴    Tab 補完
     /w ささやく  /s 叫ぶ  /me または : エモート  /3 テキスト でチャンネル3  // 前回のチャンネル
-    Ctrl+Space または F2 パレット    F1 このヘルプ    F3 サイドバー    Esc 戻る
+    Ctrl+Space または F2 パレット    F1 ヘルプ    F3 サイドバー    F4 ダイアログ    Esc 戻る
     Alt+1-9 会話の番号    Alt+a 次の未読    F5/F6 前／次の会話
     サイドバー：Up/Down 選択、Left/Right タブ、Enter 実行（人はメニューが開きます）、Esc 入力に戻る
     Ctrl+C を２回：ログアウトして終了
     マウス：会話、タブ、行、ボタンをクリック、ホイールでスクロール、送信ボタンまたは Enter で送信
 tui-help-keys-vim =
-    Vim キー（keys = "vim"）：Esc で入力からノーマルへ、i または Enter で入力に戻ります。
+    Vim キー（navigation_mode = "vim"）：Esc で入力からノーマルへ、i または Enter で入力に戻ります。
     ノーマル：1-9 会話  [ ] 前／次  Tab 未読  j/k g/G スクロール  / 検索  c 閉じる
       r レーダー  f フレンド  a 移動  p プロフィール  s サイドバー  o アウトフィット  d ダイアログ  x 立ち上がる  z 離席  ? ヘルプ
       n/N アニメーション  A ＡＯ  S ＡＯの座り  C 切替    サイドバー内：j/k g/G h/l Enter m $ w t T
@@ -78,7 +78,7 @@ tui-ao-previous = 前へ
 tui-ao-next = 次へ
 tui-status-afk = 離席中
 tui-status-offline = オフライン
-tui-status-dialogs = ダイアログ{ $count }件
+tui-dialog-short = F4：ダイアログ{ $count }件
 tui-dialog-waiting = ダイアログが{ $count }件待っています。Esc の後に d で開きます。
 tui-search = { $title } - 検索：{ $query }
 tui-typing = { $names }が入力中…
@@ -106,9 +106,10 @@ tui-map-destination = { $object }が目的地を示しています：{ $slurl }
 tui-region-restart = リージョンは{ $seconds }秒後に再起動します。
 tui-dialog-from = { $object }（所有者：{ $owner }）
 tui-url-open = リンクを開く
-tui-url-actions-hint = y で開く、c でコピー、n で断る、x で無視、Esc で後回し
+tui-url-default-hint = Enter で開く、c でコピー、Esc で断る、x で無視
 tui-url-copy = リンクをコピー
 tui-url-copy-failed = リンクを端末のクリップボードに送れませんでした：{ $reason }
+tui-chat-log-failed = 会話を保存できなかったため、チャットログの記録を停止しました。
 tui-url-invalid = 制御文字のないHTTPとHTTPSのリンクのみ開けます。
 tui-url-open-failed = { $url }を開けませんでした：{ $reason }
 tui-question = スクリプトが次の許可を求めています：{ $permissions }
@@ -138,9 +139,10 @@ tui-kind-buffer = 会話
 tui-palette = パレット
 tui-palette-hint = 入力して絞り込み、Up/Down で選択、Enter で実行、Esc で閉じる
 tui-no-match = 該当なし
-tui-menu-hint = 1-9、0、a、b で選択、x で無視、Esc で後回し
+tui-menu-default-hint = Enter で既定を選択、1-9、0、a、b で選択、Esc で後回し
+tui-yes-no-menu-hint = Enter はい、Esc いいえ、1-9 で選択、x で無視
 tui-textbox-hint = Enter で送信、Esc で後回し
-tui-prompt-hint = y はい、n いいえ、x 無視、Esc で後回し
+tui-prompt-default-hint = Enter または y はい、Esc または n いいえ、x 無視
 tui-tab-radar = レーダー
 tui-tab-inspect = プロフィール
 tui-inspect-hint = j/k スクロール、m ＩＭ、$ 支払う、w 歩いて移動、t ＴＰを送る、T ＴＰを頼む、Esc 閉じる・歩行停止
@@ -186,8 +188,9 @@ tui-usage-tpoffer = 使い方：ＩＭで /tpoffer メッセージ
 tui-help-commands = コマンド
 tui-help-hint = Up/Down でスクロール、Esc で閉じる
 tui-composer-hint = 入力してチャット · / でコマンド · F1 ヘルプ
-tui-navigation-hints = F1 ヘルプ · F2 検索 · F3 サイドバー · F5/F6 チャット · Alt+1–9 選択
-tui-navigation-hints-compact = F1 ヘルプ · F2 検索 · F3 サイドバー · F5/F6 チャット
+tui-draft-preserved = 下書きを保持しました。このコマンドを始める前に、下書きを完了するか消去してください。
+tui-navigation-hints = F1 ヘルプ · F2 検索 · F3 サイドバー · F4 ダイアログ · F5/F6 チャット · Alt+1–9 選択
+tui-navigation-hints-compact = F1 ヘルプ · F2 検索 · F3 サイドバー · F4 ダイアログ · F5/F6 チャット
 tui-navigation-hints-minimal = F1 ヘルプ · F3 · F5/F6
 tui-sidebar-focus-hint = F3 サイドバーを選択
 tui-sidebar-vim-hint = Enter 開く · j/k 選択 · h/l タブ
