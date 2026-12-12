@@ -218,6 +218,7 @@ pub struct Loaded {
 }
 
 pub struct Writer {
+    pub directory: std::path::PathBuf,
     pub sender: Sender<Job>,
     pub errors: Receiver<()>,
     pub loaded: Receiver<Loaded>,
@@ -262,7 +263,10 @@ impl Writer {
             let setup = if log.settle(timeout) {
                 log.dir()
                     .ok_or_else(|| io::Error::other("transcript folder unavailable"))
-                    .and_then(std::fs::create_dir_all)
+                    .and_then(|dir| {
+                        std::fs::create_dir_all(dir)?;
+                        Ok(dir.to_path_buf())
+                    })
             } else {
                 Err(io::Error::other("transcript placement timed out"))
             };
@@ -427,10 +431,11 @@ impl Writer {
                 Err(io::Error::other("transcript shutdown did not finish"))
             }
         })?;
-        initialized
+        let directory = initialized
             .recv()
             .map_err(|_| io::Error::other("chat log initialization stopped"))??;
         Ok(Self {
+            directory,
             sender,
             errors,
             loaded,
@@ -673,6 +678,8 @@ mod tests {
         let agent = Uuid::from_u128(42);
         let grid = "example.invalid";
         let writer = Writer::start(&dir, None, agent, "Example", "Resident", grid).unwrap();
+        let log_dir = dir.join(agent.to_string()).join("chat_logs").join(names::clean_file_name(grid));
+        assert_eq!(writer.directory, log_dir);
         let line = Line {
             time: String::new(),
             who: "Example".into(),
@@ -695,7 +702,6 @@ mod tests {
                 .unwrap();
         }
         writer.finish().unwrap();
-        let log_dir = dir.join(agent.to_string()).join("chat_logs").join(names::clean_file_name(grid));
         let local = std::fs::read_to_string(log_dir.join("chat.txt")).unwrap().replace("\r\n", "\n");
         let private = std::fs::read_to_string(log_dir.join("Jane Doe.txt")).unwrap().replace("\r\n", "\n");
         let expected = format::format_line(Some(&format::stamp(SystemTime::UNIX_EPOCH, true)), "Example", "hello\nworld");

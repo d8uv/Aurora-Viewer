@@ -88,6 +88,9 @@ pub enum Kind {
         lure: Uuid,
         godlike: bool,
     },
+    TeleportRequest {
+        from: Uuid,
+    },
     GroupInvite {
         group: Uuid,
         transaction: Uuid,

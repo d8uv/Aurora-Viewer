@@ -38,7 +38,7 @@ tui-help =
           --grid GRID|URI  Agni, Aditi or a login URI (Agni by default)
           --loginuri URI   login URI (alternative to --grid)
           --language CODE  interface language (en, fr, ja)
-          --far DISTANCE   draw distance, 32 to 1024 (default: 64)
+          --drawdistance M draw distance, 32 to 1024 (default: 64)
           --bandwidth KBPS maximum bandwidth
           --rlva           turn RLVa on for this session
           --offline        preview the interface without connecting
@@ -134,7 +134,6 @@ tui-lure-sent = Teleport offered to { $name }.
 tui-group-invite-title = { $name } invites you to a group
 tui-group-notice = Group notice from { $name }: { $text }
 tui-friendship-offered = { $name } offers you friendship.
-tui-teleport-request = { $name } asks for a teleport: { $text }
 tui-outfit-wearing = Wearing { $name }…
 tui-outfit-failed = The outfit could not be worn: { $error }
 tui-home = Home
@@ -192,8 +191,8 @@ tui-friendship-ended = { $name } is no longer your friend.
 tui-friendship-accepted = { $name } accepted your friendship.
 tui-tprequest-offline = { $name } is offline: a teleport request needs them online.
 tui-tprequest-sent = Teleport requested from { $name }.
-tui-usage-tprequest = Usage: /tprequest message, in an IM
-tui-usage-tpoffer = Usage: /tpoffer message, in an IM
+tui-usage-teleport-request = Usage: /tprequest [message] in their IM, or /tprequest name outside an IM (UUIDs also work).
+tui-usage-teleport-offer = Usage: /tpoffer [message] in their IM, or /tpoffer name outside an IM (UUIDs also work).
 tui-help-commands = Commands
 tui-help-hint = Up/Down scroll, Esc closes
 tui-composer-hint = Type to chat · / for commands · F1 help
@@ -237,10 +236,10 @@ tui-cmd-groundsit = Sit on the ground
 tui-cmd-walk = Walk to someone nearby (Esc or /stop cancels)
 tui-cmd-walk-args = <name>
 tui-cmd-stop = Stop walking
-tui-cmd-tpoffer = Offer a teleport to you: in their IM, or give their UUID first
-tui-cmd-tpoffer-args = [uuid] [message]
-tui-cmd-tprequest = Ask someone to teleport you to them (in their IM)
-tui-cmd-tprequest-args = [message]
+tui-cmd-teleport-offer = Offer a teleport: in their IM, or give their name or UUID
+tui-cmd-teleport-offer-args = [name|uuid] [message]
+tui-cmd-teleport-request = Ask for a teleport: in their IM, or give their name or UUID
+tui-cmd-teleport-request-args = [name|uuid] [message]
 tui-cmd-who = Inspect someone: names, place, overhead text
 tui-cmd-who-args = [name]
 tui-cmd-group = Open a group chat
@@ -259,6 +258,15 @@ tui-cmd-find = Show only chat lines containing the text; no text clears it
 tui-cmd-find-args = [text]
 tui-cmd-sidebar = Show or hide the sidebar
 tui-cmd-sidebar-args = [on|off]
+tui-cmd-paths = Show the configuration, data, cache and chat-log locations
+tui-path-global-config = Shared configuration: { $path }
+tui-path-profile-config = Profile configuration: { $path }
+tui-path-data = Profile data: { $path }
+tui-path-cache = Cache folder (reserved; world assets are not cached): { $path }
+tui-path-diagnostic-log = Diagnostic log (not chat): { $path }
+tui-path-chat-logs = Chat transcripts: { $path }
+tui-path-chat-logs-disabled = Chat logging is off. Set save_chat_logs = true in config.toml to enable it.
+tui-paths-hint = Type /paths to see where configuration and local files are stored.
 tui-cmd-palette = Open the palette: outfits, places, people, chats, commands
 tui-cmd-say = Send text exactly as typed, even when it starts with a slash
 tui-cmd-say-args = <text>

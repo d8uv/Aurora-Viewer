@@ -462,6 +462,7 @@ pub struct App {
     pub menu: CommandMenu,
     drafts: HashMap<BufferKind, ChatDraft>,
     pub chat_log: Option<crossbeam_channel::Sender<chat_log::Job>>,
+    pub storage_paths: Vec<String>,
     pending_logs: Vec<chat_log::Entry>,
     log_stems: HashMap<BufferKind, String>,
     log_generations: HashMap<BufferKind, u64>,
@@ -549,6 +550,7 @@ impl App {
             menu: CommandMenu::default(),
             drafts: HashMap::new(),
             chat_log: None,
+            storage_paths: Vec::new(),
             pending_logs: Vec::new(),
             log_stems: HashMap::new(),
             log_generations: HashMap::new(),
@@ -658,6 +660,13 @@ impl App {
         self.chat_log = None;
         self.pending_logs.clear();
         self.answering(|app| app.system(tr!("tui-chat-log-failed")));
+    }
+
+    pub fn storage_status(&mut self, status: String) {
+        self.answering(|app| {
+            app.system(status);
+            app.system(tr!("tui-paths-hint"));
+        });
     }
 
     fn push_line(&mut self, buffer: usize, line: Line) {
@@ -2123,11 +2132,19 @@ impl App {
                 self.world.ask_name(m.from_agent_id);
                 self.system(tr!("tui-friendship-accepted", name = self.world.chat_name_or(from, &m.from_name)));
             }
-            im::TELEPORT_REQUEST => self.system(tr!(
-                "tui-teleport-request",
-                name = self.world.chat_name_or(from, &m.from_name),
-                text = m.message
-            )),
+            im::TELEPORT_REQUEST if !from.is_nil() && from != me => {
+                if !self.rlva.can_accept_teleport_request(from) {
+                    return;
+                }
+                let name = self.world.chat_name_or(from, &m.from_name);
+                let title = tr!("world-teleport-invites-requests-a-teleport", from = name);
+                let mut body = if self.rlva.can_recv_im(from) { m.message } else { String::new() };
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(tr!("world-teleport-invites-offer-a-teleport"));
+                self.prompt(title, body, Kind::TeleportRequest { from }, self.config.bell.lure, Instant::now());
+            }
             other => log::debug!("IM dialog {other} from {from} ignored"),
         }
     }
@@ -2538,20 +2555,13 @@ impl App {
                     }
                 }
             }
-            Cmd::TpRequest => match self.im_target() {
-                Some(to) => self.request_teleport(to, args),
-                None => self.system(tr!("tui-usage-tprequest")),
+            Cmd::TpRequest => match self.teleport_target(args) {
+                Some((to, message)) => self.request_teleport(to, message),
+                None => self.system(tr!("tui-usage-teleport-request")),
             },
-            Cmd::TpOffer => match self.im_target() {
-                Some(to) => self.offer_teleport(to, args),
-                // Firestorm's `offertp <uuid>`.
-                None => match args.split_once(char::is_whitespace).map_or((args, ""), |(a, b)| (a, b)) {
-                    (first, message) if Uuid::parse_str(first).is_ok_and(|id| !id.is_nil()) => {
-                        let to = Uuid::parse_str(first).unwrap_or_default();
-                        self.offer_teleport(to, message);
-                    }
-                    _ => self.system(tr!("tui-usage-tpoffer")),
-                },
+            Cmd::TpOffer => match self.teleport_target(args) {
+                Some((to, message)) => self.offer_teleport(to, message),
+                None => self.system(tr!("tui-usage-teleport-offer")),
             },
             Cmd::Pay => self.slash_pay(args),
             Cmd::Balance => {
@@ -2588,6 +2598,11 @@ impl App {
                 };
                 if !self.sidebar {
                     self.focus = Focus::Chat;
+                }
+            }
+            Cmd::Paths => {
+                for path in self.storage_paths.clone() {
+                    self.system(path);
                 }
             }
             Cmd::Palette => {
@@ -2707,6 +2722,19 @@ impl App {
             BufferKind::Im(to) => Some(to),
             _ => None,
         }
+    }
+
+    fn teleport_target<'a>(&self, args: &'a str) -> Option<(Uuid, &'a str)> {
+        let target = if let Some(to) = self.im_target() {
+            Some((to, args))
+        } else {
+            let (first, message) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            match Uuid::parse_str(first) {
+                Ok(to) => Some((to, message)),
+                Err(_) => self.find_person(args).map(|to| (to, "")),
+            }
+        };
+        target.filter(|(to, _)| !to.is_nil() && *to != self.agent())
     }
 
     /// LLAvatarActions::teleportRequest: only an online friend, or someone
@@ -4213,6 +4241,16 @@ impl App {
         let Some(prompt) = self.dialogs.take(id) else { return };
         if matches!(prompt.kind, Kind::Lure { .. }) && answer == Answer::Yes && !self.rlva.can_accept_lure() {
             self.system(tr!("tui-rlva-blocked"));
+        } else if let Kind::TeleportRequest { from } = prompt.kind {
+            // Desktop Aurora's answer_teleport_invite: Yes sends an offer;
+            // declining a request sends no packet.
+            if answer == Answer::Yes {
+                if self.rlva.can_accept_teleport_request(from) {
+                    self.offer_teleport(from, "");
+                } else {
+                    self.system(tr!("tui-rlva-blocked"));
+                }
+            }
         } else if let Kind::Url { url } = &prompt.kind {
             if answer == Answer::Yes {
                 self.open_urls.push(url.clone());
@@ -5794,6 +5832,186 @@ mod tests {
         let mut app = App::new(&crate::login::offline(), Config::default(), false, now);
         app.out.clear();
         app
+    }
+
+    #[test]
+    fn tui_storage_status_and_paths_are_visible_without_logging_or_sending_them() {
+        let now = Instant::now();
+        let mut app = chat_app(now);
+        let (sender, jobs) = crossbeam_channel::unbounded();
+        app.chat_log = Some(sender);
+        app.storage_paths = vec![
+            "Configuration: /synthetic/config.toml".into(),
+            "Transcripts: /synthetic/logs".into(),
+        ];
+        app.storage_status(app.storage_paths[1].clone());
+        assert!(
+            app.world.buffers[app.current]
+                .lines
+                .iter()
+                .any(|line| line.text == app.storage_paths[1])
+        );
+        assert_eq!(last_line(&app, BufferKind::Local), tr!("tui-paths-hint"));
+        type_text(&mut app, "/paths", now);
+        press(&mut app, KeyCode::Enter, now);
+        for path in &app.storage_paths {
+            assert!(app.world.buffers[app.current].lines.iter().any(|line| &line.text == path));
+        }
+        assert!(jobs.is_empty(), "local diagnostics must not be written to conversation transcripts");
+        assert!(app.out.is_empty(), "local diagnostics must not be sent to the grid");
+    }
+
+    #[test]
+    fn tui_teleport_commands_dispatch_exactly_with_names_or_im_messages() {
+        let now = Instant::now();
+        let peer = Uuid::from_u128(77);
+        for (command, request) in [("tpoffer", false), ("tprequest", true)] {
+            for keys in [Keymap::Chat, Keymap::Vim] {
+                let mut app = chat_app(now);
+                app.config.keys = keys;
+                app.mode = Mode::Insert;
+                app.friends.form(peer);
+                app.friends.set_online(&[peer], true);
+                app.world.set_legacy_name(peer, "Example", "Resident");
+                type_text(&mut app, &format!("/{command} Example"), now);
+                press(&mut app, KeyCode::Enter, now);
+                let matches_command = |c: &NetCommand, expected: &str| match c {
+                    NetCommand::OfferTeleport { to, message } => !request && to == &[peer] && message == expected,
+                    NetCommand::SendImDialog {
+                        to,
+                        dialog,
+                        id,
+                        message,
+                        bucket,
+                    } => {
+                        request && *to == peer && *dialog == im::TELEPORT_REQUEST && id.is_nil() && message == expected && bucket.is_empty()
+                    }
+                    _ => false,
+                };
+                let default_message = if request { "" } else { tr!("tui-lure-message") };
+                assert!(
+                    app.out.iter().any(|c| matches_command(c, default_message)),
+                    "{command}: {:?}",
+                    app.out
+                );
+                assert!(!app.out.iter().any(|c| matches!(c, NetCommand::TeleportToRegion { .. })));
+                assert!(
+                    !app.world.buffers[app.current]
+                        .lines
+                        .iter()
+                        .any(|line| line.text == tr!("tui-usage-tp"))
+                );
+
+                app.out.clear();
+                type_text(&mut app, &format!("/{command} {peer} Come over"), now);
+                press(&mut app, KeyCode::Enter, now);
+                assert!(app.out.iter().any(|c| matches_command(c, "Come over")));
+                for invalid in [Uuid::nil(), app.agent()] {
+                    app.out.clear();
+                    type_text(&mut app, &format!("/{command} {invalid}"), now);
+                    press(&mut app, KeyCode::Enter, now);
+                    assert!(app.out.is_empty());
+                }
+
+                app.open_im(peer);
+                app.out.clear();
+                type_text(&mut app, &format!("/{command} Can we meet?"), now);
+                press(&mut app, KeyCode::Enter, now);
+                assert!(
+                    app.out.iter().any(|c| matches_command(c, "Can we meet?")),
+                    "{command}: {:?}",
+                    app.out
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tui_teleport_request_can_be_accepted_end_to_end_without_a_grid() {
+        let now = Instant::now();
+        let mut requester = chat_app(now);
+        let mut login = crate::login::offline();
+        login.agent_id = Uuid::from_u128(2);
+        let mut receiver = App::new(&login, Config::default(), true, now);
+        receiver.out.clear();
+        requester.compose(&format!("/tprequest {} Please invite me", receiver.agent()));
+        press(&mut requester, KeyCode::Enter, now);
+        let request = requester
+            .out
+            .iter()
+            .find_map(|c| match c {
+                NetCommand::SendImDialog { to, dialog, message, .. } if *to == receiver.agent() => Some((*dialog, message.clone())),
+                _ => None,
+            })
+            .expect("request packet");
+        let packet = InstantMessage {
+            from_agent_id: requester.agent(),
+            from_name: "Example Resident".into(),
+            to_agent_id: receiver.agent(),
+            dialog: request.0,
+            session_id: Uuid::nil(),
+            message: request.1,
+            offline: false,
+            from_group: false,
+            binary_bucket: Vec::new(),
+            timestamp: 0,
+        };
+        receiver.on_im(packet.clone());
+        assert!(receiver.bell);
+        assert!(matches!(receiver.dialogs.items.front().unwrap().kind, Kind::TeleportRequest { from } if from == requester.agent()));
+        receiver.open_dialog(None);
+        press(&mut receiver, KeyCode::Enter, now);
+        assert!(receiver.dialogs.is_empty());
+        assert!(
+            receiver
+                .out
+                .iter()
+                .any(|c| matches!(c, NetCommand::OfferTeleport { to, .. } if to == &[requester.agent()]))
+        );
+
+        let lure = Uuid::from_u128(88);
+        requester.on_im(InstantMessage {
+            from_agent_id: receiver.agent(),
+            to_agent_id: requester.agent(),
+            dialog: im::LURE_USER,
+            session_id: lure,
+            message: "Come over".into(),
+            ..packet.clone()
+        });
+        requester.open_dialog(None);
+        press(&mut requester, KeyCode::Enter, now);
+        assert!(
+            requester
+                .out
+                .iter()
+                .any(|c| matches!(c, NetCommand::AcceptLure { lure_id, godlike: false } if *lure_id == lure))
+        );
+
+        receiver.out.clear();
+        receiver.on_im(packet.clone());
+        receiver.open_dialog(None);
+        press(&mut receiver, KeyCode::Esc, now);
+        assert!(!receiver.out.iter().any(|c| matches!(c, NetCommand::OfferTeleport { .. })));
+
+        receiver.on_im(packet.clone());
+        receiver.open_dialog(None);
+        receiver.rlva.handle(Uuid::from_u128(99), "@tprequest=n", None);
+        press(&mut receiver, KeyCode::Enter, now);
+        assert!(!receiver.out.iter().any(|c| matches!(c, NetCommand::OfferTeleport { .. })));
+        receiver.on_im(packet.clone());
+        assert!(receiver.dialogs.is_empty(), "restricted requests do not open a prompt");
+        receiver
+            .rlva
+            .handle(Uuid::from_u128(99), &format!("@tprequest:{}=add", requester.agent()), None);
+        receiver.on_im(packet);
+        receiver.open_dialog(None);
+        press(&mut receiver, KeyCode::Enter, now);
+        assert!(
+            receiver
+                .out
+                .iter()
+                .any(|c| matches!(c, NetCommand::OfferTeleport { to, .. } if to == &[requester.agent()]))
+        );
     }
 
     fn spoken(app: &App) -> Vec<String> {

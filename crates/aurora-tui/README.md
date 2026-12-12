@@ -31,7 +31,7 @@ cargo run -p aurora-tui -- --login Jane Doe --url secondlife://Ahern/128/128/30
 | `--grid GRID\|URI` | select Agni, Aditi or a login URI (default Agni) |
 | `--loginuri URI` | specify a login URI directly |
 | `--language CODE` | select the interface language (`en`, `fr` or `ja`), including for `--help` |
-| `--far DISTANCE` | draw distance, 32 to 1024 m (default 64) |
+| `--drawdistance DISTANCE` | draw distance, 32 to 1024 m (default 64) |
 | `--bandwidth KBPS` | maximum bandwidth (default 500) |
 | `--rlva` | turn RLVa on for this session |
 | `--offline` | preview the interface without connecting |
@@ -70,8 +70,10 @@ chats when the chat list is hidden in a narrow pane. The sidebar shows its
 tab commands and, when focused, how to select a row and open its actions.
 Use `F3` again or `Esc` to return to the composer.
 Command buttons act on the selected person when clicked; when typed, `/walk`,
-`/who`, `/im` and `/pay` take a name. `/tprequest` is typed in that person's
-IM, while `/tpoffer` takes a UUID outside an IM.
+`/who`, `/im` and `/pay` take a name. In a person's IM, `/tpoffer [message]`
+and `/tprequest [message]` act on that person. Outside an IM, give either
+command a nearby person's or friend's name, or a UUID. A UUID may be followed
+by a message; otherwise the whole argument is the person's name.
 
 Each chat keeps its own unsent draft, cursor and sent history until it is
 closed. The composer grows as you type (up to eight rows, depending on pane
@@ -105,12 +107,13 @@ Chat syntax is the viewers' own and is not a command: `/w text` whisper
 | `/tp SLurl` (`/teleport`) · `/home` (`/tph`) | teleport to a place · home |
 | `/walk name` · `/stop` | walk to someone nearby (`Esc` also cancels) · stop |
 | `/sit [seat]` · `/stand` · `/groundsit` | sit on a seat, stand, sit on the ground |
-| `/tpoffer [uuid] [message]` · `/tprequest [message]` | offer a teleport · ask someone to teleport you (in their IM) |
+| `/tpoffer` · `/tprequest` | offer or request a teleport: `[message]` in their IM, otherwise `name` or `uuid [message]` |
 | `/who [name]` (`/inspect`) | the Inspect window |
 | `/outfit [name]` · `/ao [on\|off\|sits\|cycle\|next\|prev\|set name]` | wear an outfit (no name opens the picker) · the animation overrider |
 | `/afk` · `/dialogs` · `/close` · `/quit` (`/logout`) | away · open the oldest waiting dialog · close this chat · log out |
 | `/radar` · `/friends` · `/go` · `/sidebar [on\|off]` | show a sidebar tab, show or hide the sidebar |
 | `/find [text]` · `/palette [text]` · `/say text` | filter the chat · the palette · send exactly as typed |
+| `/paths` | show the actual configuration, data, cache, diagnostic-log and chat-log locations |
 
 A macro (`macros.toml`, below) shows in the `/` menu with its expansion. A
 macro with the name of a built-in command replaces it.
@@ -248,6 +251,9 @@ Old short names are no longer read; use the names above. Profile settings
 override global settings. New profile stubs
 list every setting, including `chat_log_location`; existing files are never
 rewritten.
+Named profiles also create a commented global configuration on first use,
+without replacing an existing file. An explicit `--profile DIR` stays
+self-contained and does not create a global configuration.
 
 `keyword_alerts = "auto"` alerts on your names as before; `"off"` disables keyword
 alerts. A comma-separated list replaces automatic name matching and matches
@@ -270,6 +276,9 @@ remain in Aurora's default per-account settings directory, independently of
 the selected transcript location, exactly as on desktop. Switch viewers
 after a clean exit so queued writes finish. These files contain private
 conversations; protect the folder. Logging remains off by default.
+The startup message shows whether logging is enabled and its resolved
+directory. `/paths` shows it again, including custom locations; do not look
+for conversation transcripts in the diagnostic `logs/` folder.
 
 `~/.config/aurora-tui/macros.toml` maps `/alias` to a line:
 
@@ -280,8 +289,21 @@ heal = "/3 heal"
 
 ## Many instances on one machine
 
-Each profile has its own `~/.local/share/aurora-tui/<profile>/` (inventory
-cache, log, `instance.lock`) and `~/.cache/aurora-tui/<profile>/`. A second
+Like desktop Aurora, paths come from the platform's standard-directory
+API. On Linux they respect `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+`XDG_CACHE_HOME`; the defaults are:
+
+| Files | Default location |
+|---|---|
+| Shared configuration and macros | `~/.config/aurora-tui/` |
+| Profile configuration, diagnostic logs and instance lock | `~/.local/share/aurora-tui/<profile>/` |
+| Cache folder (reserved) | `~/.cache/aurora-tui/<profile>/` |
+| Conversation transcripts | `~/.config/auroraviewer/accounts/<account-id>/chat_logs/<grid>/` |
+
+`~/.local/cache` is not a standard Linux cache location. Aurora Chat does
+not download/cache world geometry, textures or audio, and currently keeps
+its inventory model in memory, so an empty cache folder is normal.
+Existing local files are not moved or deleted. A second
 instance of the same profile is refused. Opt-in conversation transcripts and
 Chat Service archives deliberately share desktop Aurora's per-account files;
 other profile data stays isolated. The desktop viewer's single-instance D-Bus name, `auroraviewer://`
@@ -339,7 +361,7 @@ entries are not deleted or migrated.
   (titlers) and sitting. The names of nearby seats are asked for with
   RequestObjectPropertiesFamily, at most 8 a second, each object once.
 - **Interest list:** the camera sits just behind the avatar with `Far` at 64 m
-  by default; `--far 32` keeps busy regions quieter.
+  by default; `--drawdistance 32` keeps busy regions quieter.
 - **Agent updates:** sent on any change (movement, rotation, flags) and as a
   1 Hz keep-alive while still, by the shared `aurora-net` session.
 - **Redraws:** only on network events, key presses and a 1 Hz status tick.

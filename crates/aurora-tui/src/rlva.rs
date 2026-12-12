@@ -254,6 +254,10 @@ impl Rlva {
     pub fn can_accept_lure(&self) -> bool {
         !self.enabled || !self.has("tplure")
     }
+
+    pub fn can_accept_teleport_request(&self, from: Uuid) -> bool {
+        !self.enabled || !self.has("tprequest") || self.options("tprequest").any(|id| Uuid::parse_str(id) == Ok(from))
+    }
 }
 
 #[cfg(test)]

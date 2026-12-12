@@ -101,10 +101,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--grid" => out.grid = Some(grid_uri(value(&mut it, &inline, "--grid")?)),
             "--loginuri" => out.grid = Some(value(&mut it, &inline, "--loginuri")?),
             "--language" => out.language = Some(value(&mut it, &inline, "--language")?),
-            "--far" => {
-                let v: f32 = value(&mut it, &inline, "--far")?
+            "--drawdistance" => {
+                let v: f32 = value(&mut it, &inline, "--drawdistance")?
                     .parse()
-                    .map_err(|_| "--far needs a number of metres".to_owned())?;
+                    .map_err(|_| "--drawdistance needs a number of metres".to_owned())?;
+                if !v.is_finite() {
+                    return Err("--drawdistance needs a finite number of metres".to_owned());
+                }
                 out.far = Some(v.clamp(32.0, 1024.0));
             }
             "--bandwidth" => {
@@ -182,7 +185,7 @@ mod tests {
             "--profile=jane",
             "--location",
             "home",
-            "--far",
+            "--drawdistance",
             "10",
             "--rlva",
         ]);
@@ -230,6 +233,12 @@ mod tests {
     #[test]
     fn errors() {
         assert!(parse(["--bogus".to_string()]).is_err());
+        assert!(parse(["--far".into(), "64".into()]).is_err());
+        for value in ["NaN", "inf", "metres"] {
+            assert!(parse([format!("--drawdistance={value}")]).is_err());
+        }
+        assert_eq!(run(&["--drawdistance=128"]).far, Some(128.0));
+        assert_eq!(run(&["--drawdistance", "2048"]).far, Some(1024.0));
         assert!(parse(["--account".to_string()]).is_err());
         assert_eq!(parse(["--version".to_string()]).unwrap(), Parsed::Version);
         assert!(parse(["jane".into(), "doe".into()]).is_err());

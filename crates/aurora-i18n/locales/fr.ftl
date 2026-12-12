@@ -38,7 +38,7 @@ tui-help =
           --grid GRILLE|URI Agni, Aditi ou une URI (Agni par défaut)
           --loginuri URI   URI de connexion (alternative à --grid)
           --language CODE  langue de l’interface (en, fr, ja)
-          --far DISTANCE   distance d’affichage, de 32 à 1024 (par défaut : 64)
+          --drawdistance M distance d’affichage, de 32 à 1024 (par défaut : 64)
           --bandwidth KBPS bande passante maximale
           --rlva           active RLVa pour cette session
           --offline        aperçu de l’interface sans connexion
@@ -134,7 +134,6 @@ tui-lure-sent = Téléportation proposée à { $name }.
 tui-group-invite-title = { $name } vous invite dans un groupe
 tui-group-notice = Notice de groupe de { $name } : { $text }
 tui-friendship-offered = { $name } vous propose son amitié.
-tui-teleport-request = { $name } demande une téléportation : { $text }
 tui-outfit-wearing = Mise de la tenue { $name }…
 tui-outfit-failed = La tenue n’a pas pu être portée : { $error }
 tui-home = Domicile
@@ -192,8 +191,8 @@ tui-friendship-ended = { $name } n’est plus votre ami.
 tui-friendship-accepted = { $name } a accepté votre amitié.
 tui-tprequest-offline = { $name } est hors ligne : une demande de téléportation demande qu’il soit en ligne.
 tui-tprequest-sent = Téléportation demandée à { $name }.
-tui-usage-tprequest = Utilisation : /tprequest message, dans un IM
-tui-usage-tpoffer = Utilisation : /tpoffer message, dans un IM
+tui-usage-teleport-request = Utilisation : /tprequest [message] dans son IM, ou /tprequest nom ailleurs (les UUID fonctionnent aussi).
+tui-usage-teleport-offer = Utilisation : /tpoffer [message] dans son IM, ou /tpoffer nom ailleurs (les UUID fonctionnent aussi).
 tui-help-commands = Commandes
 tui-help-hint = Haut/Bas défile, Échap ferme
 tui-composer-hint = Écrivez pour discuter · / pour les commandes · F1 aide
@@ -237,10 +236,10 @@ tui-cmd-groundsit = S’assoit par terre
 tui-cmd-walk = Marche vers une personne proche (Échap ou /stop annule)
 tui-cmd-walk-args = <nom>
 tui-cmd-stop = Arrête la marche
-tui-cmd-tpoffer = Propose une téléportation vers vous : dans son IM, ou donnez d’abord son UUID
-tui-cmd-tpoffer-args = [uuid] [message]
-tui-cmd-tprequest = Demande à quelqu’un de vous téléporter vers lui (dans son IM)
-tui-cmd-tprequest-args = [message]
+tui-cmd-teleport-offer = Propose une téléportation : dans son IM, ou indiquez son nom ou UUID
+tui-cmd-teleport-offer-args = [nom|uuid] [message]
+tui-cmd-teleport-request = Demande une téléportation : dans son IM, ou indiquez son nom ou UUID
+tui-cmd-teleport-request-args = [nom|uuid] [message]
 tui-cmd-who = Affiche le profil de quelqu’un : noms, lieu, texte flottant
 tui-cmd-who-args = [nom]
 tui-cmd-group = Ouvre le chat d’un groupe
@@ -259,6 +258,15 @@ tui-cmd-find = N’affiche que les lignes contenant le texte ; sans texte, effac
 tui-cmd-find-args = [texte]
 tui-cmd-sidebar = Affiche ou masque le panneau
 tui-cmd-sidebar-args = [on|off]
+tui-cmd-paths = Affiche les emplacements de la configuration, des données, du cache et des conversations
+tui-path-global-config = Configuration commune : { $path }
+tui-path-profile-config = Configuration du profil : { $path }
+tui-path-data = Données du profil : { $path }
+tui-path-cache = Dossier de cache (réservé ; les ressources du monde ne sont pas mises en cache) : { $path }
+tui-path-diagnostic-log = Journal technique (pas les conversations) : { $path }
+tui-path-chat-logs = Conversations enregistrées : { $path }
+tui-path-chat-logs-disabled = Enregistrement des conversations désactivé. Ajoutez save_chat_logs = true dans config.toml pour l’activer.
+tui-paths-hint = Tapez /paths pour voir où se trouvent la configuration et les fichiers locaux.
 tui-cmd-palette = Ouvre la palette : tenues, lieux, personnes, discussions, commandes
 tui-cmd-say = Envoie le texte tel quel, même s’il commence par une barre oblique
 tui-cmd-say-args = <texte>

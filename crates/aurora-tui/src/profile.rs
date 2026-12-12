@@ -77,20 +77,32 @@ impl Profile {
         let mut config = Config::load(global, Some(&profile.data))?;
         config.account = account;
         profile.create_config(config.account.as_deref())?;
+        if args.profile_dir.is_none() {
+            fs::create_dir_all(global)?;
+            Self::create_config_file(
+                &global.join("config.toml"),
+                None,
+                "# Shared defaults for every Aurora Chat profile.\n# Profile settings and command-line options override these values.",
+            )?;
+        }
         Ok((profile, config))
     }
 
     fn create_config(&self, account: Option<&str>) -> io::Result<()> {
-        let path = self.data.join("config.toml");
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Self::create_config_file(
+            &self.data.join("config.toml"),
+            account,
+            "# Profile settings override the global config.toml (see /paths).\n# Command-line options override both. No passwords or MFA codes here.",
+        )
+    }
+
+    fn create_config_file(path: &Path, account: Option<&str>, header: &str) -> io::Result<()> {
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
             Err(e) => return Err(e),
         };
-        writeln!(
-            file,
-            "# Profile settings override ~/.config/aurora-tui/config.toml.\n# Command-line options override both. No passwords or MFA codes here."
-        )?;
+        writeln!(file, "{header}")?;
         if let Some(account) = account {
             writeln!(file, "account = \"{account}\"")?;
         }
@@ -100,7 +112,7 @@ impl Profile {
     /// `explicit` is a `--profile <path>`; otherwise `name` (the profile or
     /// the account) selects `~/.local/share/aurora-tui/<name>` and
     /// `~/.cache/aurora-tui/<name>`. The shared config folder only holds the
-    /// user's own macros and defaults, read-only for the viewer.
+    /// user's own macros and defaults; existing files are never overwritten.
     pub fn open(name: &str, explicit: Option<&Path>) -> io::Result<Profile> {
         let base = directories::BaseDirs::new().ok_or_else(|| io::Error::other("no home folder"))?;
         let name = sanitize(name);
@@ -261,5 +273,21 @@ mod tests {
         drop(a);
         assert!(Profile::open("t", Some(&dir)).is_ok());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_config_stub_never_replaces_existing_settings() {
+        let dir = std::env::temp_dir().join(format!("aurora-tui-global-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        Profile::create_config_file(&path, None, "# Shared defaults").unwrap();
+        let stub = fs::read_to_string(&path).unwrap();
+        assert!(stub.contains("# save_chat_logs = false"));
+        assert!(!stub.lines().any(|line| line.starts_with("account = ")));
+        fs::write(&path, "save_chat_logs = true\n").unwrap();
+        Profile::create_config_file(&path, None, "# Shared defaults").unwrap();
+        assert!(Config::load(&dir, None).unwrap().chat_log);
+        assert_eq!(fs::read_to_string(path).unwrap(), "save_chat_logs = true\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

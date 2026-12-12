@@ -38,7 +38,7 @@ tui-help =
           --grid GRID|URI  Agni、Aditi、またはログインＵＲＩ（既定：Agni）
           --loginuri URI   ログインＵＲＩ（--grid の代わりに使用）
           --language CODE  インターフェース言語（en、fr、ja）
-          --far DISTANCE   描画距離、３２～１０２４（既定：６４）
+          --drawdistance M 描画距離、３２～１０２４（既定：６４）
           --bandwidth KBPS 最大帯域幅
           --rlva           このセッションでＲＬＶａをオンにします
           --offline        接続せずにインターフェースをプレビューします
@@ -125,7 +125,6 @@ tui-lure-sent = { $name }さんにテレポートを送りました。
 tui-group-invite-title = { $name }さんからグループへの招待
 tui-group-notice = { $name }さんからのグループ通知：{ $text }
 tui-friendship-offered = { $name }さんからフレンド登録の申し込みがありました。
-tui-teleport-request = { $name }さんがテレポートを求めています：{ $text }
 tui-outfit-wearing = { $name }を着用しています…
 tui-outfit-failed = アウトフィットを着用できませんでした：{ $error }
 tui-home = ホーム
@@ -183,8 +182,8 @@ tui-friendship-ended = { $name }さんとのフレンド登録が解除されま
 tui-friendship-accepted = { $name }さんがフレンド登録を承諾しました。
 tui-tprequest-offline = { $name }さんはオフラインです。テレポートの依頼には相手がオンラインである必要があります。
 tui-tprequest-sent = { $name }さんにテレポートを依頼しました。
-tui-usage-tprequest = 使い方：ＩＭで /tprequest メッセージ
-tui-usage-tpoffer = 使い方：ＩＭで /tpoffer メッセージ
+tui-usage-teleport-request = 使い方：相手のＩＭで /tprequest [メッセージ]、それ以外では /tprequest 名前（UUID も指定できます）。
+tui-usage-teleport-offer = 使い方：相手のＩＭで /tpoffer [メッセージ]、それ以外では /tpoffer 名前（UUID も指定できます）。
 tui-help-commands = コマンド
 tui-help-hint = Up/Down でスクロール、Esc で閉じる
 tui-composer-hint = 入力してチャット · / でコマンド · F1 ヘルプ
@@ -225,10 +224,10 @@ tui-cmd-groundsit = 地面に座る
 tui-cmd-walk = 近くの人へ歩いて移動（Esc または /stop で中止）
 tui-cmd-walk-args = <名前>
 tui-cmd-stop = 歩行を止める
-tui-cmd-tpoffer = 自分へのテレポートを送る：相手のＩＭ内で、または先に UUID を指定
-tui-cmd-tpoffer-args = [uuid] [メッセージ]
-tui-cmd-tprequest = 相手に自分をテレポートしてもらうよう依頼（相手のＩＭ内で）
-tui-cmd-tprequest-args = [メッセージ]
+tui-cmd-teleport-offer = テレポートを送る：相手のＩＭ内で、または名前や UUID を指定
+tui-cmd-teleport-offer-args = [名前|uuid] [メッセージ]
+tui-cmd-teleport-request = テレポートを依頼：相手のＩＭ内で、または名前や UUID を指定
+tui-cmd-teleport-request-args = [名前|uuid] [メッセージ]
 tui-cmd-who = 名前、場所、頭上テキストなどを表示
 tui-cmd-who-args = [名前]
 tui-cmd-group = グループチャットを開く
@@ -247,6 +246,15 @@ tui-cmd-find = テキストを含む行だけを表示（テキストなしで�
 tui-cmd-find-args = [テキスト]
 tui-cmd-sidebar = サイドバーの表示／非表示
 tui-cmd-sidebar-args = [on|off]
+tui-cmd-paths = 設定、データ、キャッシュ、チャットログの保存先を表示
+tui-path-global-config = 共通設定：{ $path }
+tui-path-profile-config = プロフィールの設定：{ $path }
+tui-path-data = プロフィールのデータ：{ $path }
+tui-path-cache = キャッシュフォルダー（予約済み。ワールドのアセットはキャッシュしません）：{ $path }
+tui-path-diagnostic-log = 診断ログ（会話とは別）：{ $path }
+tui-path-chat-logs = 会話の保存先：{ $path }
+tui-path-chat-logs-disabled = 会話の保存は無効です。有効にするには config.toml に save_chat_logs = true を設定してください。
+tui-paths-hint = /paths で設定とローカルファイルの保存先を確認できます。
 tui-cmd-palette = パレットを開く：アウトフィット、場所、人、会話、コマンド
 tui-cmd-say = スラッシュで始まっていても、テキストをそのまま送信
 tui-cmd-say-args = <テキスト>

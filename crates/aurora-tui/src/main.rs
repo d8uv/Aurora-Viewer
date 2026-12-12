@@ -125,6 +125,28 @@ fn run() -> io::Result<()> {
     let log_errors = chat_log.as_ref().map_or_else(never, |writer| writer.errors.clone());
     let log_loaded = chat_log.as_ref().map_or_else(never, |writer| writer.loaded.clone());
     let log_requests = chat_log.as_ref().map_or_else(never, |writer| writer.requests.clone());
+    app.storage_paths = vec![
+        tr!(
+            "tui-path-global-config",
+            path = profile.config.join("config.toml").display().to_string()
+        ),
+        tr!(
+            "tui-path-profile-config",
+            path = profile.data.join("config.toml").display().to_string()
+        ),
+        tr!("tui-path-data", path = profile.data.display().to_string()),
+        tr!("tui-path-cache", path = profile.cache.display().to_string()),
+        tr!("tui-path-diagnostic-log", path = profile.log_path().display().to_string()),
+    ];
+    let transcript_path = match &chat_log {
+        Some(writer) => tr!("tui-path-chat-logs", path = writer.directory.display().to_string()),
+        None => tr!("tui-path-chat-logs-disabled").to_owned(),
+    };
+    app.storage_paths.push(transcript_path.clone());
+    for path in &app.storage_paths {
+        log::info!("{path}");
+    }
+    app.storage_status(transcript_path);
     app.sync_log_buffers();
     app.offline = net.is_none();
     if app.offline {

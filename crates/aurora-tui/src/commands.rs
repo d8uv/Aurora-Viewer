@@ -36,6 +36,7 @@ pub enum Cmd {
     Dialogs,
     Find,
     Sidebar,
+    Paths,
     Palette,
     Say,
     Close,
@@ -119,14 +120,21 @@ pub const SPECS: &[Spec] = &[
     spec!(GroundSit, "groundsit", [], Nothing, "tui-cmd-groundsit"),
     spec!(Walk, "walk", [], Input, "tui-cmd-walk", "tui-cmd-walk-args"),
     spec!(Stop, "stop", [], Nothing, "tui-cmd-stop"),
-    spec!(TpOffer, "tpoffer", [], Input, "tui-cmd-tpoffer", "tui-cmd-tpoffer-args"),
+    spec!(
+        TpOffer,
+        "tpoffer",
+        [],
+        Input,
+        "tui-cmd-teleport-offer",
+        "tui-cmd-teleport-offer-args"
+    ),
     spec!(
         TpRequest,
         "tprequest",
         ["tpreq"],
         Input,
-        "tui-cmd-tprequest",
-        "tui-cmd-tprequest-args"
+        "tui-cmd-teleport-request",
+        "tui-cmd-teleport-request-args"
     ),
     spec!(Who, "who", ["inspect"], Input, "tui-cmd-who", "tui-cmd-who-args"),
     spec!(Group, "group", [], Input, "tui-cmd-group", "tui-cmd-group-args"),
@@ -140,6 +148,7 @@ pub const SPECS: &[Spec] = &[
     spec!(Dialogs, "dialogs", [], Nothing, "tui-cmd-dialogs"),
     spec!(Find, "find", [], Input, "tui-cmd-find", "tui-cmd-find-args"),
     spec!(Sidebar, "sidebar", [], Nothing, "tui-cmd-sidebar", "tui-cmd-sidebar-args"),
+    spec!(Paths, "paths", [], Nothing, "tui-cmd-paths"),
     spec!(Palette, "palette", [], Nothing, "tui-cmd-palette"),
     spec!(Say, "say", [], Input, "tui-cmd-say", "tui-cmd-say-args"),
     spec!(Close, "close", [], Nothing, "tui-cmd-close"),
@@ -272,7 +281,7 @@ mod tests {
             assert_eq!(spec(s.cmd).name, s.name);
             assert_eq!(find(&s.name.to_uppercase()).map(|f| f.cmd), Some(s.cmd));
         }
-        assert_eq!(SPECS.len(), 28);
+        assert_eq!(SPECS.len(), 29);
         // Chat syntax is not a command: it must stay the viewers' own.
         for word in ["w", "s", "me"] {
             assert!(find(word).is_none());
@@ -290,7 +299,7 @@ mod tests {
     fn tui_menu_lists_prefix_matches_then_macros() {
         let macros = BTreeMap::from([("pal".to_owned(), "/3 attack".to_owned()), ("zap".to_owned(), "/stand".to_owned())]);
         let names = |p: &str| suggestions(p, &macros).into_iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names("pa"), ["pay", "palette", "pal"]);
+        assert_eq!(names("pa"), ["pay", "paths", "palette", "pal"]);
         assert_eq!(
             names("tp"),
             ["tp", "tpoffer", "tprequest", "home"],
