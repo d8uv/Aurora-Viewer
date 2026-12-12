@@ -269,7 +269,6 @@ tui-path-instance-lock = Instance lock: { $path }
 tui-path-diagnostic-log = Diagnostic log (not chat): { $path }
 tui-path-chat-logs = Chat transcripts: { $path }
 tui-path-chat-logs-disabled = Chat logging is off. Set save_chat_logs = true in config.toml to enable it.
-tui-paths-hint = Type /paths to see where configuration and local files are stored.
 tui-cmd-palette = Open the palette: outfits, places, people, chats, commands
 tui-cmd-say = Send text exactly as typed, even when it starts with a slash
 tui-cmd-say-args = <text>

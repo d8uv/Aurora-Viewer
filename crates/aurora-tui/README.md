@@ -281,9 +281,9 @@ remain in Aurora's default per-account settings directory, independently of
 the selected transcript location, exactly as on desktop. Switch viewers
 after a clean exit so queued writes finish. These files contain private
 conversations; protect the folder. Logging remains off by default.
-The startup message shows whether logging is enabled and its resolved
-directory. `/paths` shows it again, including custom locations; do not look
-for conversation transcripts in the diagnostic `logs/` folder.
+`/paths` shows whether logging is enabled and its resolved directory,
+including custom locations; do not look for conversation transcripts in the
+diagnostic `logs/` folder.
 
 `~/.config/aurora-tui/macros.toml` maps `/alias` to a line:
 

@@ -662,13 +662,6 @@ impl App {
         self.answering(|app| app.system(tr!("tui-chat-log-failed")));
     }
 
-    pub fn storage_status(&mut self, status: String) {
-        self.answering(|app| {
-            app.system(status);
-            app.system(tr!("tui-paths-hint"));
-        });
-    }
-
     fn push_line(&mut self, buffer: usize, line: Line) {
         self.push_line_with_original(buffer, line, None);
     }
@@ -5838,7 +5831,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_storage_status_and_paths_are_visible_without_logging_or_sending_them() {
+    fn tui_paths_are_shown_on_request_without_logging_or_sending_them() {
         let now = Instant::now();
         let mut app = chat_app(now);
         let (sender, jobs) = crossbeam_channel::unbounded();
@@ -5847,14 +5840,12 @@ mod tests {
             "Configuration: /synthetic/config.toml".into(),
             "Transcripts: /synthetic/logs".into(),
         ];
-        app.storage_status(app.storage_paths[1].clone());
         assert!(
             app.world.buffers[app.current]
                 .lines
                 .iter()
-                .any(|line| line.text == app.storage_paths[1])
+                .all(|line| !app.storage_paths.contains(&line.text))
         );
-        assert_eq!(last_line(&app, BufferKind::Local), tr!("tui-paths-hint"));
         type_text(&mut app, "/paths", now);
         press(&mut app, KeyCode::Enter, now);
         for path in &app.storage_paths {

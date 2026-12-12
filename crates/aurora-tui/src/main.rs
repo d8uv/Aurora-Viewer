@@ -150,15 +150,13 @@ fn run() -> io::Result<()> {
         Some(path) => tr!("tui-path-inventory-cache", path = path.display().to_string()),
         None => tr!("tui-path-inventory-cache-offline").to_owned(),
     });
-    let transcript_path = match &chat_log {
+    app.storage_paths.push(match &chat_log {
         Some(writer) => tr!("tui-path-chat-logs", path = writer.directory.display().to_string()),
         None => tr!("tui-path-chat-logs-disabled").to_owned(),
-    };
-    app.storage_paths.push(transcript_path.clone());
+    });
     for path in &app.storage_paths {
         log::info!("{path}");
     }
-    app.storage_status(transcript_path);
     app.sync_log_buffers();
     app.offline = net.is_none();
     if app.offline {

@@ -257,7 +257,6 @@ tui-path-instance-lock = インスタンスのロック：{ $path }
 tui-path-diagnostic-log = 診断ログ（会話とは別）：{ $path }
 tui-path-chat-logs = 会話の保存先：{ $path }
 tui-path-chat-logs-disabled = 会話の保存は無効です。有効にするには config.toml に save_chat_logs = true を設定してください。
-tui-paths-hint = /paths で設定とローカルファイルの保存先を確認できます。
 tui-cmd-palette = パレットを開く：アウトフィット、場所、人、会話、コマンド
 tui-cmd-say = スラッシュで始まっていても、テキストをそのまま送信
 tui-cmd-say-args = <テキスト>

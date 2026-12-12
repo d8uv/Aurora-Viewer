@@ -269,7 +269,6 @@ tui-path-instance-lock = Verrou de l’instance : { $path }
 tui-path-diagnostic-log = Journal technique (pas les conversations) : { $path }
 tui-path-chat-logs = Conversations enregistrées : { $path }
 tui-path-chat-logs-disabled = Enregistrement des conversations désactivé. Ajoutez save_chat_logs = true dans config.toml pour l’activer.
-tui-paths-hint = Tapez /paths pour voir où se trouvent la configuration et les fichiers locaux.
 tui-cmd-palette = Ouvre la palette : tenues, lieux, personnes, discussions, commandes
 tui-cmd-say = Envoie le texte tel quel, même s’il commence par une barre oblique
 tui-cmd-say-args = <texte>
