@@ -14,8 +14,8 @@
 // is distributed here under GPL-3.0-or-later.
 // See NOTICE.md.
 
-//! AO folder options and selection clocks, shared with the terminal viewer
-//! without depending on inventory, animation assets or rendering.
+//! Headless AO folder options and selection clocks, following desktop
+//! Aurora's `ao/mod.rs`, `ao/runtime.rs` and `ui/ao/quick.rs`.
 
 use std::time::{Duration, Instant};
 

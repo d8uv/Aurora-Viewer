@@ -34,7 +34,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-#[path = "../../aurora-viewer/src/ao/cycle.rs"]
 pub mod cycle;
 use cycle::Cursor;
 pub use cycle::Cycle;

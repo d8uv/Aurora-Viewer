@@ -22,8 +22,6 @@ pub mod anchor;
 mod anchor_blend;
 pub mod bootstrap;
 mod completion;
-mod cycle;
-pub use cycle::Cycle;
 pub mod demo;
 pub mod inventory;
 pub mod migration;
@@ -391,6 +389,40 @@ pub struct Step {
     pub order: i32,
     pub group: bool,
     pub members: Vec<Animation>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cycle {
+    pub cycle: bool,
+    pub random: bool,
+    pub seconds: f32,
+}
+
+impl Cycle {
+    pub fn parse(params: &[&str]) -> Self {
+        let seconds = params
+            .iter()
+            .find_map(|p| p.strip_prefix("CT").and_then(|v| v.parse::<f32>().ok()))
+            .unwrap_or(0.0);
+        Self {
+            cycle: params.contains(&"CY"),
+            random: params.contains(&"RN"),
+            seconds: if seconds.is_finite() { seconds.clamp(0.0, 86400.0) } else { 0.0 },
+        }
+    }
+    pub fn suffix(&self) -> String {
+        let mut s = String::new();
+        if self.seconds.is_finite() && self.seconds > 0.0 {
+            s.push_str(&format!(":CT{:.2}", self.seconds.clamp(0.0, 86400.0)));
+        }
+        if self.cycle {
+            s.push_str(":CY");
+        }
+        if self.random {
+            s.push_str(":RN");
+        }
+        s
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -35,6 +35,9 @@ pub(crate) mod chat_log {
     pub use crate::chat_log::{format, names, service, store};
 }
 pub(crate) use crate::chat_log::{avatar_names as names, inventory_offers, notifications, status, teleport_invites};
+pub(crate) mod rlva {
+    pub use crate::chat_log::legacy_strings;
+}
 
 /// Lines kept per buffer: enough scroll-back for a scene, bounded for the
 /// Pi's dozen instances.

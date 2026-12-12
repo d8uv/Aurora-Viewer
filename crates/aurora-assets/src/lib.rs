@@ -55,6 +55,8 @@ pub mod material;
 #[cfg(feature = "visual")]
 pub mod mesh;
 #[cfg(feature = "visual")]
+pub mod mesh_lod;
+#[cfg(feature = "visual")]
 pub mod mesh_physics;
 pub mod sealed;
 #[cfg(feature = "visual")]

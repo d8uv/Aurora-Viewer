@@ -30,6 +30,9 @@ pub mod dialog_names;
 #[path = "../../aurora-viewer/src/legacy_profile.rs"]
 #[allow(dead_code)]
 pub mod legacy_profile;
+#[path = "../../aurora-viewer/src/world/rlva/legacy_strings.rs"]
+#[allow(dead_code)]
+pub mod legacy_strings;
 #[path = "../../aurora-viewer/src/slurl.rs"]
 #[allow(dead_code)]
 pub(crate) mod links;
@@ -558,8 +561,16 @@ impl Service {
                         let _ = self.requests.send(aurora_net::NetCommand::ChatServiceRequest { id, url, body });
                     }
                     Action::LoadState { ticket } => {
-                        let state = self.storage_job(log, |s| s.load_state()).unwrap_or(chat_service::StateLoad::Unsafe);
+                        let (state, masks) = self
+                            .storage_job(log, |s| (s.load_state(), s.load_masks()))
+                            .unwrap_or((chat_service::StateLoad::Unsafe, None));
+                        self.manager.masks_loaded(ticket, masks.as_deref());
                         self.manager.state_loaded(ticket, state);
+                    }
+                    Action::SaveMasks(contents) => {
+                        if self.storage_job(log, move |s| s.write_masks(&contents)) != Some(true) {
+                            log::warn!("could not save chat service masks");
+                        }
                     }
                     Action::ListArchives { ticket } => {
                         let (ids, any) = self.storage_job(log, |s| s.enumerate()).unwrap_or_default();

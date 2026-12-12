@@ -27,14 +27,19 @@ use crate::movement::Preferences;
 
 /// Switching auto cycle on from the panel without an interval arms this one:
 /// at 0 s a stand would only change on its next entry, never while standing.
-const QUICK_CYCLE_SECONDS: f32 = Cycle::DEFAULT_SECONDS;
+const QUICK_CYCLE_SECONDS: f32 = 30.0;
 /// The toolbar panel's width, inside its margins.
 const PANEL_WIDTH: f32 = 300.0;
 
 /// The auto-cycle button flips the state's `:CY` option, the manager's
 /// "Switch automatically" (AOEngine::setCycle); random order is kept.
 pub(super) fn toggled(cycle: &Cycle) -> Cycle {
-    cycle.toggled()
+    let mut cycle = cycle.clone();
+    cycle.cycle = !cycle.cycle;
+    if cycle.cycle && cycle.seconds <= 0.0 {
+        cycle.seconds = QUICK_CYCLE_SECONDS;
+    }
+    cycle
 }
 
 /// The state the buttons act on: the one playing, as AOEngine::cycle uses

@@ -21,7 +21,6 @@
 //! Raw simulator signals remain authoritative for movement and transitions;
 //! only our rendered pose is remapped, and AgentAnimation broadcasts changes.
 
-use super::cycle::Cursor;
 use super::*;
 use crate::world::PlayingAnimation;
 use std::collections::{HashSet, VecDeque};
@@ -51,6 +50,16 @@ pub struct Frame<'a> {
     pub seat_animations: bool,
     pub underwater: bool,
     pub region: Option<u64>,
+}
+
+#[derive(Default)]
+struct Cursor {
+    index: usize,
+    signal: Option<Instant>,
+    next: Option<Instant>,
+    manual: bool,
+    choice_changed: bool,
+    cycle: Option<Cycle>,
 }
 
 pub struct Runtime {
@@ -356,10 +365,28 @@ impl Runtime {
         if len == 0 {
             return None;
         }
-        let picked = self.cursors.entry((state, slot)).or_default().pick(len, cycle, signal, now, roll)?;
-        let (_, changed) = picked;
+        let c = self.cursors.entry((state, slot)).or_default();
+        c.index = c.index.min(len - 1);
+        let entered = c.signal != Some(signal);
+        let timeout = c.next.is_some_and(|t| now >= t);
+        if (entered || timeout) && cycle.cycle && !c.manual {
+            c.index = if cycle.random { roll(len) % len } else { (c.index + 1) % len };
+        }
+        let changed = entered || timeout || c.manual;
         self.choices_changed |= changed;
-        Some(picked)
+        c.choice_changed |= changed;
+        let config_changed = c.cycle.as_ref() != Some(cycle);
+        if changed || config_changed {
+            c.signal = Some(signal);
+            c.next = if cycle.cycle && cycle.seconds.is_finite() && cycle.seconds > 0.0 {
+                now.checked_add(Duration::from_secs_f32(cycle.seconds.clamp(0.01, 86400.0)))
+            } else {
+                None
+            };
+            c.manual = false;
+            c.cycle = Some(cycle.clone());
+        }
+        Some((c.index, changed))
     }
 
     fn state_assets(
