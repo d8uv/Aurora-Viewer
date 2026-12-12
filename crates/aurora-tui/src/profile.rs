@@ -547,6 +547,7 @@ mod tests {
         assert!(stub.contains("# draw_distance = 64"));
         assert!(stub.contains("# navigation_mode = \"chat\""));
         assert!(stub.contains("# chat_log_location = "));
+        assert!(!Config::load(&global, Some(&data)).unwrap().chat_log);
         assert!(Profile::start(&args, &global, || panic!("account is already configured")).is_err());
         drop(profile);
         fs::write(data.join("config.toml"), "account = \"jane.doe\"\ndraw_distance = 32\n").unwrap();
@@ -594,12 +595,14 @@ mod tests {
         let path = dir.join("config.toml");
         Profile::create_config_file(&path, None, "# Shared defaults").unwrap();
         let stub = fs::read_to_string(&path).unwrap();
-        assert!(stub.contains("# save_chat_logs = false"));
+        assert!(stub.contains("# save_chat_logs = true"));
+        assert!(!Config::load(&dir, None).unwrap().chat_log);
         assert!(!stub.lines().any(|line| line.starts_with("account = ")));
-        fs::write(&path, "save_chat_logs = true\n").unwrap();
+        let enabled = stub.replace("# save_chat_logs = true", "save_chat_logs = true");
+        fs::write(&path, &enabled).unwrap();
         Profile::create_config_file(&path, None, "# Shared defaults").unwrap();
         assert!(Config::load(&dir, None).unwrap().chat_log);
-        assert_eq!(fs::read_to_string(path).unwrap(), "save_chat_logs = true\n");
+        assert_eq!(fs::read_to_string(path).unwrap(), enabled);
         fs::remove_dir_all(root).unwrap();
     }
 

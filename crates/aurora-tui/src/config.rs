@@ -23,7 +23,7 @@ pub const EXAMPLE: &str = r#"# grid = "agni"  # or "aditi" or a custom login URL
 # list_name_format = "legacy"  # "username", "display" or "complete"
 # navigation_mode = "chat"  # "vim" adds INSERT/NORMAL modes
 # keyword_alerts = "auto"  # "off" or comma-separated keywords
-# save_chat_logs = false
+# save_chat_logs = true
 # chat_log_location = "/path/to/accounts"  # omit to share desktop Aurora's default
 # message_split_delay_ms = 375
 
